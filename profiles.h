@@ -49,6 +49,30 @@ struct Library
         targetFps = defaultTargetFps();
         gameBoost = true;
         showHud = true;
+        autoWatch = false;
+    }
+    void autoTune(const wstring &path)
+    {
+        resetDefaults();
+        wstring fn = path.empty() ? L"" : fs::path(path).filename().wstring();
+        for (auto &ch : fn)
+            ch = towlower(ch);
+        // On integrated graphics, FSR 1.0 + Scenery Boost + Game Boost delivers crisp clarity & responsive pacing.
+        scaleMode = ScaleMode::FSR1;
+        sceneryBoost = true;
+        sharpLevel = 1;
+        gameBoost = true;
+        showHud = true;
+        adaptive = false;
+        targetFps = integrated ? defaultTargetFps() : (displayHz >= 110 ? 60 : 45);
+        if (fn == L"u4.exe" || fn == L"u4-l.exe" || fn == L"tll.exe" || fn == L"tll-l.exe")
+        {
+            sharpLevel = 1;
+            sceneryBoost = true;
+            gameBoost = true;
+            targetFps = defaultTargetFps();
+        }
+        save();
     }
     void select(const wstring &path)
     {
@@ -66,6 +90,7 @@ struct Library
             targetFps = (tf == 30 || tf == 36 || tf == 40 || tf == 45 || tf == 60) ? tf : defaultTargetFps();
             gameBoost = GetPrivateProfileInt(key().c_str(), L"GameBoost", 1, file.c_str()) != 0;
             showHud = GetPrivateProfileInt(key().c_str(), L"Hud", 1, file.c_str()) != 0;
+            autoWatch = GetPrivateProfileInt(key().c_str(), L"AutoWatch", 0, file.c_str()) != 0;
         }
         erase_if(recent, [&](const auto &s) { return !_wcsicmp(s.c_str(), path.c_str()); });
         recent.insert(recent.begin(), path);
@@ -88,6 +113,7 @@ struct Library
         WritePrivateProfileString(key().c_str(), L"TargetFps", to_wstring(targetFps).c_str(), file.c_str());
         WritePrivateProfileString(key().c_str(), L"GameBoost", gameBoost ? L"1" : L"0", file.c_str());
         WritePrivateProfileString(key().c_str(), L"Hud", showHud ? L"1" : L"0", file.c_str());
+        WritePrivateProfileString(key().c_str(), L"AutoWatch", autoWatch ? L"1" : L"0", file.c_str());
     }
     void clear()
     {

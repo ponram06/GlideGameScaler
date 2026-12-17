@@ -8,10 +8,11 @@ Glide runs 100% locally on Windows 11 x64 (DirectX 11/12 & integrated or discret
 
 1. Open `bin/Glide.exe` as a normal user. Select a game by:
    - Clicking **Running ▾** to pick an active game window directly (great when launched through Steam, Epic, or PlayStation Launcher),
-   - Dropping a game EXE or folder onto the panel, or using **Select EXE** / **Open folder** (scans up to 100 EXEs within 5 subfolders).
-2. Set the game to **Windowed SDR** at a smaller resolution (for Uncharted 4 on a 1920×1200 panel, start with `1280×720` Windowed, `80%` Render Scale, FSR 2 Off, V-Sync Off).
-3. Focus the game and press **F8** to start/stop scaling (`Alt + Tab` also stops scaling). If F8 conflicts with a game or laptop key, click **Start scaling** and switch to the game within 30 seconds.
-4. Per-game settings are saved in `%LOCALAPPDATA%/GlideGameScaler/profiles.ini`.
+   - Dropping a game EXE or folder onto the panel, or using **Select EXE** / **Open folder** (scans up to 120 EXEs, filtering out crash reporters/installers and sorting main game executables first).
+2. Click **Auto Tune** to apply hardware-aware defaults, and optionally enable **Auto-Watch** so scaling engages automatically whenever your selected game comes into focus (or use **Hide to Tray** to keep Glide running quietly).
+3. Set the game to **Windowed SDR** at a smaller resolution (for Uncharted 4 on a 1920×1200 panel, start with `1280×720` Windowed, `80%` Render Scale, FSR 2 Off, V-Sync Off).
+4. Focus the game and press **F8** to start/stop scaling (`Alt + Tab` also stops scaling). If F8 conflicts with a game or laptop key, click **Start scaling** and switch to the game within 30 seconds.
+5. Per-game settings are saved in `%LOCALAPPDATA%/GlideGameScaler/profiles.ini`.
 
 ## Scaling & Smoothness Modes
 
@@ -27,7 +28,8 @@ Glide runs 100% locally on Windows 11 x64 (DirectX 11/12 & integrated or discret
 
 - **Scenery Boost**: Adds perceptual vibrance (boosting muted foliage/sky tones while protecting saturated hues) and a clip-free midtone S-curve directly in the final shader pass with near-zero overhead.
 - **Sharpness (Low / Med / High)**: Tunes RCAS / CAS sharpening strength.
-- **Game Boost**: Enables 1 ms timer precision (`timeBeginPeriod(1)`), MMCSS `"Games"` scheduling, elevated GPU/process priority for Glide (`HIGH_PRIORITY_CLASS` / GPU thread priority) so scaling is not starved behind a 99%-busy game, `ABOVE_NORMAL_PRIORITY_CLASS` for the game, and smart cursor containment while the 3D camera cursor is hidden so mouse clicks do not escape a smaller window onto the desktop behind the overlay.
+- **Boost**: Enables 1 ms timer precision (`timeBeginPeriod(1)`), MMCSS `"Games"` scheduling, EcoQoS/power-throttling disable (`ProcessPowerThrottling`), temporary High Performance power plan while active (restored on exit), elevated GPU/process priority for Glide, `ABOVE_NORMAL_PRIORITY_CLASS` for the game, and smart cursor containment while the 3D camera cursor is hidden so mouse clicks do not escape a smaller window onto the desktop behind the overlay.
+- **Auto-Watch**: Automatically starts scaling after ~1.6 s whenever the selected game enters the foreground, and stops cleanly on `Alt + Tab`.
 - **In-Game HUD**: Optional top-left translucent pill showing active mode, live Game FPS, Output FPS, frame interval (ms), and GPU 3D %.
 - **Adapt window size to hold Target FPS**: Adjusts resizable game windows only when both frame time misses the selected Target FPS (`30 / 36 / 40 / 45 / 60`) and GPU 3D load is ≥ 88%, recovering when headroom returns.
 
