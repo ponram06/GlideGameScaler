@@ -29,6 +29,8 @@ Only the Intel PresentMon recorder requests administrator rights for ETW. Approv
 
 Files stay under bin/runs. Each run includes raw PresentMon data, available GPU samples and a summary for the most active swap chain per executable. Blank means unavailable. PresentFPS uses mean present interval as a proxy for game throughput with built-in generation off. DisplayFPS uses positive display durations. Compare the baseline game row with the scaled Glide row. Check timestamps for gaps, menus or partial runs. Never add the two rows. Mean and p99 intervals are milliseconds. System3DPercent averages the busiest 3D engine across processes. ClickEstMs is a software estimate for eligible baseline mouse clicks. External measurement is needed to establish actual input-to-panel delay through the overlay.
 
+ProcessInputEstimateMs averages valid MsAllInputToPhotonLatency samples for that process only. With a scaler, game input events and the final displayed image belong to different processes. Do not interpret either row as final input latency. MeanGpuBusyMs describes GPU work per frame for that swap chain. Check SpanSeconds before comparing rates, especially if scaling stopped early.
+
 ## Build and test
 
 Use Visual Studio 2022 Build Tools with x64 MSVC and PowerShell 7. Run **./build.ps1** from this directory. Setup fetches pinned Windows SDK NuGet packages and Intel PresentMon. Subsequent launches are offline. PresentMon's license is in bin.

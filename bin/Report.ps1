@@ -18,22 +18,32 @@ $data=@(Import-Csv (Join-Path $Folder 'frames.csv'))
 if(!$data.Count){throw 'No presents captured. Check the process name and game state.'}
 $results=foreach($app in @($Game,'Glide.exe') | Select-Object -Unique){
  $chain=$data | Where-Object Application -eq $app | Group-Object ProcessID,SwapChainAddress | Sort-Object Count -Descending | Select-Object -First 1
- if(!$chain){Write-Warning "No presents for $app";continue}
+ if(!$chain){
+  if($app -ne 'Glide.exe' -or $Run -eq 'after'){Write-Warning "No presents for $app"}
+  continue
+ }
  $rows=$chain.Group
  $times=@(Get-Values $rows 'MsBetweenPresents' | Sort-Object)
  $display=@(Get-Values $rows 'DisplayedTime')
  if(!$display.Count){$display=@(Get-Values $rows 'MsBetweenDisplayChange')}
  $clicks=@(Get-Values $rows 'MsClickToPhotonLatency')
+ $inputs=@(Get-Values $rows 'MsAllInputToPhotonLatency')
+ $render=@(Get-Values $rows 'MsGPUBusy')
+ $span=[math]::Round(([double]$rows[-1].TimeInMs-[double]$rows[0].TimeInMs)/1000,2)
  if(!$clicks.Count){$clicks=@(Get-Values $rows 'ClickToPhotonLatency')}
  [pscustomobject]@{
  Run=$Run
  Application=$app
  Presents=$rows.Count
+ SpanSeconds=$span
  PresentFPS=Get-Rate $times
  DisplayFPS=Get-Rate $display
  MeanMs=Get-Mean $times
  P99Ms=if($times.Count){$times[[math]::Ceiling(.99*$times.Count)-1]}
  System3DPercent=$busy
+ MeanGpuBusyMs=Get-Mean $render
+ ProcessInputEstimateMs=Get-Mean $inputs
+ InputSamples=$inputs.Count
  ClickEstMs=if($app -ne 'Glide.exe' -and $Run -ne 'after'){Get-Mean $clicks}
  ClickEvents=$clicks.Count
  }
