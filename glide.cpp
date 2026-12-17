@@ -28,12 +28,34 @@ namespace fs = std::filesystem;
 using winrt::check_hresult;
 template <class T> using Ptr = winrt::com_ptr<T>;
 HWND panel, source;
+ULONGLONG armUntil = 0;
+bool shortcut = false;
+bool test = false;
+bool testPixels = false, testHit = false;
+atomic<bool> overlayHit{}, layeredOk{};
+atomic<HWND> testOutput{};
+bool panelSawOverlay = false;
+HWND baselineHit{};
+void checkTestOutput(HWND out)
+{
+    if (!test || !IsWindowVisible(out))
+        return;
+    testOutput = out;
+    LONG_PTR flags = GetWindowLongPtr(out, GWL_EXSTYLE);
+    constexpr DWORD required = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
+    BYTE alpha = 0;
+    DWORD mask = 0;
+    layeredOk = (flags & required) == required && GetLayeredWindowAttributes(out, nullptr, &alpha, &mask) &&
+                alpha == 255 && (mask & LWA_ALPHA);
+    if (baselineHit && WindowFromPoint({400, 296}) == baselineHit)
+        overlayHit = true;
+}
 wstring gpuName, pathName, statusLine = L"Ready   /   Switch to a windowed game and press F8.";
 fs::path home;
 atomic<int> gpu{-1}, frames{}, mixed{}, widthNow{}, heightNow{};
 int cpu = -1, ram = 0, gb = 0;
 atomic<bool> stopNow{};
-bool active = false, adaptive = false, blend = false, test = false, integrated = false;
+bool active = false, adaptive = false, blend = false, integrated = false;
 bool compositor = false;
 bool sharp = false;
 atomic<int> skipped{};
@@ -168,6 +190,7 @@ void mirror(HWND game, HWND out, int W, int H)
             UpdateWindow(out);
             check_hresult(DwmFlush());
         }
+        checkTestOutput(out);
         MsgWaitForMultipleObjectsEx(0, nullptr, 32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
 }
@@ -221,10 +244,14 @@ void run(HWND game, bool resize, bool interpolate, bool useDwm, bool enhance)
             if (f < .98)
                 fit(f);
         }
-        out = CreateWindowEx(WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT, L"GlideOutput",
-                             L"Glide output", WS_POPUP, m.left, m.top, W, H, nullptr, nullptr, GetModuleHandle(nullptr),
-                             nullptr);
+        // HTTRANSPARENT alone is scoped to the calling thread. Layered + transparent
+        // makes Windows pass mouse input to the game across process boundaries.
+        out = CreateWindowEx(WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+                             L"GlideOutput", L"Glide output", WS_POPUP, m.left, m.top, W, H, nullptr, nullptr,
+                             GetModuleHandle(nullptr), nullptr);
         if (!out)
+            throw_last_error();
+        if (!SetLayeredWindowAttributes(out, 0, 255, LWA_ALPHA))
             throw_last_error();
         if (useDwm)
         {
@@ -274,6 +301,29 @@ void run(HWND game, bool resize, bool interpolate, bool useDwm, bool enhance)
             winrt::handle ready{paced->GetFrameLatencyWaitableObject()};
             if (!ready)
                 throw hresult_error(E_FAIL, L"Display queue unavailable. Try Windows mode.");
+            // DXGI and the overlay share a thread. Keep dispatching window
+            // messages while the GPU is busy and allow immediate cancellation.
+            auto waitSlot = [&]() {
+                const double deadline = milliseconds() + 2000;
+                HANDLE h = ready.get();
+                while (!stopNow && IsWindow(game) && (test || GetForegroundWindow() == game))
+                {
+                    auto result = MsgWaitForMultipleObjectsEx(1, &h, 12, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    if (result == WAIT_OBJECT_0)
+                        return true;
+                    if (result == WAIT_FAILED)
+                        throw_last_error();
+                    MSG m;
+                    while (PeekMessage(&m, nullptr, 0, 0, PM_REMOVE))
+                    {
+                        TranslateMessage(&m);
+                        DispatchMessage(&m);
+                    }
+                    if (milliseconds() > deadline)
+                        throw hresult_error(E_FAIL, L"Display stalled. Try Windows mode.");
+                }
+                return false;
+            };
             Ptr<ID3D11Texture2D> back;
             check_hresult(swap->GetBuffer(0, IID_PPV_ARGS(back.put())));
             Ptr<ID3D11RenderTargetView> rt;
@@ -319,8 +369,8 @@ void run(HWND game, bool resize, bool interpolate, bool useDwm, bool enhance)
                         throw hresult_error(E_FAIL, L"No new frames. Try SDR windowed mode.");
                     continue;
                 }
-                if (!haveSlot && WaitForSingleObject(ready.get(), 500) != WAIT_OBJECT_0)
-                    throw hresult_error(E_FAIL, L"Display stalled. Try Windows mode.");
+                if (!haveSlot && !waitSlot())
+                    break;
                 haveSlot = true;
                 auto frame = pool.TryGetNextFrame();
                 if (!frame)
@@ -426,13 +476,14 @@ void run(HWND game, bool resize, bool interpolate, bool useDwm, bool enhance)
                     draw(1);
                     mixed++;
                     auto due = now + period * .5;
-                    if (WaitForSingleObject(ready.get(), 500) != WAIT_OBJECT_0)
-                        throw hresult_error(E_FAIL, L"Blend display queue stalled.");
+                    if (!waitSlot())
+                        break;
                     double remaining = due - milliseconds();
                     if (remaining > 1)
                         Sleep(DWORD(remaining));
                 }
                 draw(0);
+                checkTestOutput(out);
                 haveSlot = false;
                 frames++;
                 history = true;
@@ -496,7 +547,7 @@ void choose(fs::path p)
         p = files[n - 1];
     }
     if (!_wcsicmp(p.extension().c_str(), L".exe") && fs::is_regular_file(p, ec))
-        library.select(p.wstring());
+        gameLibrary.select(p.wstring());
     else
         statusLine = L"Select a Windows executable or a game folder.";
 }
@@ -522,6 +573,9 @@ void browse(bool folder)
 }
 void begin(HWND g)
 {
+    armUntil = 0;
+    KillTimer(panel, 5);
+    widthNow = heightNow = 0;
     source = g;
     stopNow = false;
     active = true;
@@ -619,7 +673,11 @@ void paint(HWND w)
     box(548, 394, 84, 30, adaptive ? mint : card);
     label(573, 397, 50, adaptive ? L"ON" : L"OFF", 15, adaptive ? bg : muted, true);
     box(26, 440, 608, 68, card);
-    label(42, 448, 580, L"F8     Toggle scaling in the active game", 18, mint, true);
+    label(42, 448, 375,
+          shortcut ? L"F8     Toggle scaling in the active game" : L"Shortcut busy   /   Use Start scaling", 18, mint,
+          true);
+    box(450, 445, 171, 30, mint);
+    label(472, 449, 145, armUntil ? L"Cancel start" : L"Start scaling", 16, bg, true);
     label(42, 477, 580,
           fs::path(pathName).filename() == L"u4.exe"
               ? L"Uncharted 4   /   1280 × 720 windowed. Try 80–90% for clearer detail."
@@ -628,6 +686,8 @@ void paint(HWND w)
     label(28, 520, 590, L"BENCHMARK    /    45 SECONDS", 14, muted, true);
     label(28, 610, 604, active ? L"Scaling   /   " + to_wstring(widthNow) + L" × " + to_wstring(heightNow) : statusLine,
           15, muted);
+    if (test)
+        box(285, 278, 90, 55, RGB(208, 53, 148));
     BitBlt(dc, 0, 0, 660, 660, h, 0, 0, SRCCOPY);
     SelectObject(h, prev);
     DeleteObject(bmp);
@@ -644,6 +704,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         paint(w);
         return 0;
     case WM_DROPFILES: {
+        armUntil = 0;
+        KillTimer(w, 5);
         wchar_t file[32768];
         if (DragQueryFile((HDROP)a, 0, file, 32768))
             choose(file);
@@ -655,20 +717,48 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         int x = LOWORD(b), y = HIWORD(b);
         if (active || x < 26 || x >= 634)
             return 0;
+        if (y >= 440 && y < 477 && x >= 444)
+        {
+            if (armUntil)
+            {
+                armUntil = 0;
+                KillTimer(w, 5);
+                statusLine = L"Start cancelled.";
+            }
+            else if (pathName.empty())
+            {
+                statusLine = L"Select the running game EXE first.";
+            }
+            else
+            {
+                armUntil = GetTickCount64() + 30000;
+                SetTimer(w, 5, 150, nullptr);
+                statusLine = L"Switch to " + fs::path(pathName).filename().wstring() +
+                             L" within 30 seconds. Alt + Tab stops scaling.";
+            }
+            InvalidateRect(w, nullptr, FALSE);
+            return 0;
+        }
+        if (armUntil)
+        {
+            armUntil = 0;
+            KillTimer(w, 5);
+            statusLine = L"Start cancelled.";
+        }
         if (y >= 183 && y < 218 && x > 516)
         {
             HMENU menu = CreatePopupMenu();
-            for (size_t i = 0; i < library.recent.size(); ++i)
-                AppendMenu(menu, MF_STRING, i + 1, library.recent[i].c_str());
+            for (size_t i = 0; i < gameLibrary.recent.size(); ++i)
+                AppendMenu(menu, MF_STRING, i + 1, gameLibrary.recent[i].c_str());
             AppendMenu(menu, MF_STRING, 100, L"Clear recent list");
             POINT pt;
             GetCursorPos(&pt);
             int n = TrackPopupMenu(menu, TPM_RETURNCMD, pt.x, pt.y, 0, w, nullptr);
             DestroyMenu(menu);
             if (n == 100)
-                library.clear();
+                gameLibrary.clear();
             else if (n)
-                choose(library.recent[n - 1]);
+                choose(gameLibrary.recent[n - 1]);
         }
         if (y >= 222 && y < 264 && x >= 26 && x < 634)
         {
@@ -688,14 +778,14 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             compositor = mode == 0;
             sharp = mode == 2;
             blend = mode == 3;
-            library.save();
+            gameLibrary.save();
             statusLine = blend ? L"Use only if you have GPU headroom and can tolerate extra delay."
                                : L"Mode selected. Press F8 in the game.";
         }
         if (y >= 394 && y < 424)
         {
             adaptive = !adaptive;
-            library.save();
+            gameLibrary.save();
         }
         if (y >= 548 && y < 588)
         {
@@ -716,9 +806,32 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         return 0;
     }
     case WM_TIMER:
+        if (a == 5)
+        {
+            if (!armUntil || GetTickCount64() >= armUntil || active)
+            {
+                if (armUntil)
+                    statusLine = L"Timed out. Select the running game's EXE, or use F8 in game.";
+                armUntil = 0;
+                KillTimer(w, 5);
+                return 0;
+            }
+            auto g = GetForegroundWindow();
+            DWORD pid = 0;
+            if (!g || g == w || !GetWindowThreadProcessId(g, &pid) || pid == GetCurrentProcessId())
+                return 0;
+            winrt::handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)};
+            DWORD count = 32768;
+            wchar_t exe[32768];
+            if (process && QueryFullProcessImageName(process.get(), 0, exe, &count) &&
+                !_wcsicmp(exe, pathName.c_str()) && g == GetForegroundWindow())
+                begin(g);
+            return 0;
+        }
         if (test && a == 4)
         {
             KillTimer(w, 4);
+            baselineHit = WindowFromPoint({400, 296});
             begin(w);
             return 0;
         }
@@ -731,9 +844,33 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             InvalidateRect(w, nullptr, FALSE);
             return 0;
         }
-        if (test && a == 3)
+        if (test && (a == 3 || a == 7))
         {
+            if (a == 3 &&
+                (!testPixels || !testHit || !overlayHit || (!compositor && frames < 5) || (blend && mixed < 1)))
+                return 0;
             stopNow = true;
+            return 0;
+        }
+        if (test && a == 6)
+        {
+            // An opaque marker at source (330,305) should land at (400,296)
+            // in the 800x640 letterboxed output. The uncovered panel marker
+            // is deliberately offset. No input events are sent.
+            POINT point{400, 296};
+            HDC desktop = GetDC(nullptr);
+            COLORREF pixel = GetPixel(desktop, point.x, point.y);
+            ReleaseDC(nullptr, desktop);
+            if (abs(int(GetRValue(pixel)) - 208) < 25 && abs(int(GetGValue(pixel)) - 53) < 25 &&
+                abs(int(GetBValue(pixel)) - 148) < 25)
+            {
+                testPixels = true;
+                auto hit = WindowFromPoint(point);
+                if (hit == testOutput)
+                    panelSawOverlay = true;
+                if (baselineHit && hit == baselineHit)
+                    testHit = true;
+            }
             return 0;
         }
         sample();
@@ -769,6 +906,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         if (test)
         {
             wofstream log(home / L"test.log");
+            log << L"Visible marker " << testPixels << L", underlying window hit " << testHit << L", panel saw overlay "
+                << panelSawOverlay << L", output-thread hit " << overlayHit << L", layered " << layeredOk << endl;
             log << statusLine << L"  " << widthNow << L"x" << heightNow << L" GPU " << gpu << endl;
             DestroyWindow(w);
         }
@@ -777,8 +916,11 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         stopNow = true;
         if (worker.joinable())
             worker.join();
-        PostQuitMessage(
-            test && ((compositor ? widthNow < 1 : (frames < 5 || (blend && mixed < 1))) || !errorText.empty()) ? 1 : 0);
+        PostQuitMessage(test && (!testPixels || !testHit || !overlayHit || !layeredOk || panelSawOverlay ||
+                                 (compositor ? widthNow < 1 : (frames < 5 || (blend && mixed < 1))) ||
+                                 !errorText.empty())
+                            ? 1
+                            : 0);
         return 0;
     }
     return DefWindowProc(w, msg, a, b);
@@ -819,13 +961,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR args, int)
         compositor = integrated;
     if (!test)
     {
-        library.open();
-        if (!library.recent.empty() && !*args)
+        gameLibrary.open();
+        if (!gameLibrary.recent.empty() && !*args)
         {
-            auto recent = library.recent.front();
+            auto recent = gameLibrary.recent.front();
             error_code ec;
             if (fs::is_regular_file(recent, ec) && !_wcsicmp(fs::path(recent).extension().c_str(), L".exe"))
-                library.select(recent);
+                gameLibrary.select(recent);
         }
     }
     PdhOpenQuery(nullptr, 0, &query);
@@ -848,9 +990,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR args, int)
                            CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, instance, nullptr);
     if (!panel)
         return 2;
+    if (test)
+        SetWindowPos(panel, HWND_TOPMOST, 180, 60, 0, 0, SWP_NOSIZE);
     BOOL dark = TRUE;
     DwmSetWindowAttribute(panel, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
-    if (!test && !RegisterHotKey(panel, 1, MOD_NOREPEAT, VK_F8))
+    shortcut = !test && RegisterHotKey(panel, 1, MOD_NOREPEAT, VK_F8);
+    if (!test && !shortcut)
         statusLine = L"Hotkey unavailable. Close other Glide instances and restart.";
     ShowWindow(panel, SW_SHOW);
     UpdateWindow(panel);
@@ -860,7 +1005,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR args, int)
         blend = wstring(args) == L"--test";
         SetTimer(panel, 2, 40, nullptr);
         SetTimer(panel, 3, 3500, nullptr);
+        SetTimer(panel, 7, 12000, nullptr);
         SetTimer(panel, 4, 500, nullptr);
+        SetTimer(panel, 6, 300, nullptr);
     }
     else if (*args)
     {

@@ -7,8 +7,8 @@ Glide runs locally on Windows 11 x64. The game must render fewer pixels to free 
 
 1. Open bin/Glide.exe as a normal user. Drop a game EXE or folder on the panel, use the picker or launch through your normal launcher. A quoted path also works on the command line. Folder lookup lists up to 100 executables within five subdirectories. Choose only a trusted game executable.
 2. Choose windowed SDR at a smaller resolution. Try 1280 × 800 on a 1920 × 1200 panel or 1280 × 720 for a 16:9 game. Start with resizing off.
-3. Focus the actual game and press **F8**. Repeat to stop. Alt + Tab also stops scaling. The foreground window determines what gets captured.
-4. Prefer a controller or relative mouse input. Absolute pointer coordinates are not remapped. Stop scaling to use desktop menus.
+3. Focus the actual game and press **F8**. Repeat to stop. Alt + Tab also stops scaling. If F8 conflicts with a game control or laptop function key, select the running game EXE, click **Start scaling**, then switch back to that game within 30 seconds. Only the selected executable can trigger this button. The F8 shortcut works on the active game independently of the launcher selection.
+4. Prefer a controller or relative mouse input. Windows passes mouse hits through the layered output to the underlying window. Absolute pointer coordinates are not remapped. Stop scaling to use menus. If firing feels delayed, compare in the original window with scaling off.
 
 Recent remembers ten game paths in %LOCALAPPDATA%/GlideGameScaler/profiles.ini. Selecting a game loads its saved mode and resizing choice. The foreground hotkey uses the current panel settings. Clear recent list removes the saved paths. A launch always requires an explicit click.
 
@@ -64,8 +64,11 @@ Get-Content .\bin\test.log
 
 This briefly captures Glide's own visible test panel and exercises both shader passes regardless of GPU load. Exit zero indicates successful capture and blend submissions. This test does not measure game performance. Run **./test.ps1** for all four mode checks and **./package.ps1** to create the portable ZIP from an explicit file list.
 
+The interactive checks use an on-screen colored marker and compare Windows hit testing at that location before and after scaling. Leave the test windows unobstructed. These tests do not send clicks or measure input latency. They require an unlocked Windows desktop.
+
 ## Design references
 
 - [Magpie](https://github.com/Blinue/Magpie) and [Microsoft's capture examples](https://github.com/microsoft/Windows.UI.Composition-Win32-Samples) informed the external window approach.
 - [AMD FSR](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/super-resolution-interpolation/) can use engine data unavailable from a captured color surface. Prefer a game's native temporal upscaler when available. This prototype has no FSR, optical flow, ONNX or DirectML pass. Additional GPU work needs measured headroom.
 - [Intel PresentMon console metrics](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/README-ConsoleApplication.md) provide process-level event data.
+- [Windows layered window behavior](https://learn.microsoft.com/en-us/windows/win32/winmsg/window-features#layered-windows) describes mouse pass-through.

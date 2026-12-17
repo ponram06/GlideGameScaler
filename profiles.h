@@ -78,4 +78,4 @@ struct Library
         compositor = integrated;
         sharp = blend = adaptive = false;
     }
-} library;
+} gameLibrary;
