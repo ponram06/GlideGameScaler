@@ -1,5 +1,6 @@
-param([Parameter(Mandatory)][string]$Folder,[string]$Game='u4.exe',[string]$Run='unknown')
+param([Parameter(Mandatory)][string]$Folder,[string]$Game='u4.exe',[string]$Run='unknown',[int]$ExpectedSeconds=60)
 $ErrorActionPreference='Stop'
+if(Test-Path (Join-Path $Folder 'incomplete.txt')){throw 'This run was marked incomplete.'}
 function Get-Mean($Values){
  if($Values.Count){[math]::Round(($Values | Measure-Object -Average).Average,2)}
 }
@@ -36,6 +37,7 @@ $results=foreach($app in @($Game,'Glide.exe') | Select-Object -Unique){
  Application=$app
  Presents=$rows.Count
  SpanSeconds=$span
+ Coverage=if($span -lt .95*$ExpectedSeconds){'Partial'}else{'Complete'}
  PresentFPS=Get-Rate $times
  DisplayFPS=Get-Rate $display
  MeanMs=Get-Mean $times
@@ -49,6 +51,10 @@ $results=foreach($app in @($Game,'Glide.exe') | Select-Object -Unique){
  }
 }
 if(!$results){throw 'No matching game or scaler swap chain.'}
+if($results.Application -notcontains $Game){throw 'No game data captured.'}
+if($Run -eq 'after' -and $results.Application -notcontains 'Glide.exe'){
+ Write-Warning 'No active Glide output recorded. Treat this as a game-only run.'
+}
 $results | Export-Csv (Join-Path $Folder 'summary.csv') -NoTypeInformation
 $results | Format-List
 Write-Host "Saved $Folder"

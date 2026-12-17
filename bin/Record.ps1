@@ -10,6 +10,7 @@ $tool=Join-Path $PSScriptRoot 'PresentMon.exe'
 if((Get-FileHash $tool).Hash -ne '809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A'){throw 'Unexpected PresentMon version'}
 $target=@(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($Game)) -ErrorAction SilentlyContinue)
 if(!$target.Count){throw "Start $Game before recording"}
+if($target.Count -ne 1){throw "Multiple instances of $Game detected. Select one instance before recording."}
 $folder=Join-Path $PSScriptRoot ('runs\'+(Get-Date -Format yyyyMMdd-HHmmss)+'-'+$Run)
 New-Item -ItemType Directory -Path $folder | Out-Null
 $raw=Join-Path $folder 'frames.csv'
@@ -33,5 +34,9 @@ while(!$process.HasExited -and $clock.Elapsed.TotalSeconds -lt $Seconds){
 if(!$process.WaitForExit(15000)){throw 'Recorder did not finish in time'}
 [System.Media.SystemSounds]::Exclamation.Play()
 if($gpu.Count){$gpu | Export-Csv (Join-Path $folder 'gpu.csv') -NoTypeInformation}
+if($target[0].HasExited){
+ 'The original game process exited. Exclude this recording from comparisons.' | Set-Content (Join-Path $folder 'incomplete.txt')
+ throw 'Game exited during the recording. No result will be reported.'
+}
 if($process.ExitCode -ne 0 -or !(Test-Path $raw)){throw "PresentMon failed. Exit $($process.ExitCode)"}
-& (Join-Path $PSScriptRoot 'Report.ps1') -Folder $folder -Game $Game -Run $Run
+& (Join-Path $PSScriptRoot 'Report.ps1') -Folder $folder -Game $Game -Run $Run -ExpectedSeconds $Seconds
