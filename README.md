@@ -31,6 +31,8 @@ Files stay under bin/runs. Each run includes raw PresentMon data, available GPU 
 
 ProcessInputEstimateMs averages valid MsAllInputToPhotonLatency samples for that process only. With a scaler, game input events and the final displayed image belong to different processes. Do not interpret either row as final input latency. MeanGpuBusyMs describes GPU work per frame for that swap chain. Check SpanSeconds before comparing rates, especially if scaling stopped early.
 
+For a control run use **-Run check** with the same settings and scaling off. Compare DisplayP99Ms on the visible output. Higher values indicate longer gaps among the slowest frames. When Glide covers the game, the source application's display metrics only describe its underlying window. For after runs the report trims buffered game events to the observed Glide presentation interval. If the game exits, the recorder marks that run incomplete and skips reporting.
+
 ## Build and test
 
 Use Visual Studio 2022 Build Tools with x64 MSVC and PowerShell 7. Run **./build.ps1** from this directory. Setup fetches pinned Windows SDK NuGet packages and Intel PresentMon. Subsequent launches are offline. PresentMon's license is in bin.

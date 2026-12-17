@@ -17,6 +17,14 @@ $gpuFile=Join-Path $Folder 'gpu.csv'
 if(Test-Path $gpuFile){$busy=Get-Mean @(Import-Csv $gpuFile | ForEach-Object {[double]$_.Busy3D})}
 $data=@(Import-Csv (Join-Path $Folder 'frames.csv'))
 if(!$data.Count){throw 'No presents captured. Check the process name and game state.'}
+# ETW can flush older game events when recording begins. Restrict both
+# processes to the scaler's active interval for an overlay comparison.
+$overlay=@($data | Where-Object Application -eq 'Glide.exe')
+if($Run -eq 'after' -and $overlay.Count -gt 1){
+ $first=[double]$overlay[0].TimeInMs
+ $last=[double]$overlay[-1].TimeInMs
+ $data=@($data | Where-Object {[double]$_.TimeInMs -ge $first -and [double]$_.TimeInMs -le $last})
+}
 $results=foreach($app in @($Game,'Glide.exe') | Select-Object -Unique){
  $chain=$data | Where-Object Application -eq $app | Group-Object ProcessID,SwapChainAddress | Sort-Object Count -Descending | Select-Object -First 1
  if(!$chain){
@@ -27,6 +35,7 @@ $results=foreach($app in @($Game,'Glide.exe') | Select-Object -Unique){
  $times=@(Get-Values $rows 'MsBetweenPresents' | Sort-Object)
  $display=@(Get-Values $rows 'DisplayedTime')
  if(!$display.Count){$display=@(Get-Values $rows 'MsBetweenDisplayChange')}
+ $sortedDisplay=@($display | Sort-Object)
  $clicks=@(Get-Values $rows 'MsClickToPhotonLatency')
  $inputs=@(Get-Values $rows 'MsAllInputToPhotonLatency')
  $render=@(Get-Values $rows 'MsGPUBusy')
@@ -40,6 +49,9 @@ $results=foreach($app in @($Game,'Glide.exe') | Select-Object -Unique){
  Coverage=if($span -lt .95*$ExpectedSeconds){'Partial'}else{'Complete'}
  PresentFPS=Get-Rate $times
  DisplayFPS=Get-Rate $display
+ DisplayP99Ms=if($sortedDisplay.Count){$sortedDisplay[[math]::Ceiling(.99*$sortedDisplay.Count)-1]}
+ DisplayIntervals=$display.Count
+ DisplayOver50Ms=@($display | Where-Object {$_ -gt 50}).Count
  MeanMs=Get-Mean $times
  P99Ms=if($times.Count){$times[[math]::Ceiling(.99*$times.Count)-1]}
  System3DPercent=$busy
