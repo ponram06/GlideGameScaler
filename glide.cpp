@@ -35,6 +35,7 @@ int cpu = -1, ram = 0, gb = 0;
 atomic<bool> stopNow{};
 bool active = false, adaptive = false, blend = false, test = false, integrated = false;
 bool compositor = false;
+bool sharp = false;
 atomic<int> skipped{};
 double milliseconds()
 {
@@ -93,6 +94,18 @@ V vs(uint id:SV_VertexID){
  v.p=float4(v.uv*float2(2,-2)+float2(-1,1),0,1);return v;
 }
 float4 scale(V v):SV_Target{return float4(nowTex.Sample(linearClamp,v.uv).rgb,1);}
+// Limit the unsharp mask to avoid bright rims and excessive noise in dark areas.
+float4 detail(V v):SV_Target{
+ float3 c=nowTex.Sample(linearClamp,v.uv).rgb;
+ float3 l=nowTex.Sample(linearClamp,v.uv,int2(-1,0)).rgb;
+ float3 r=nowTex.Sample(linearClamp,v.uv,int2( 1,0)).rgb;
+ float3 t=nowTex.Sample(linearClamp,v.uv,int2(0,-1)).rgb;
+ float3 b=nowTex.Sample(linearClamp,v.uv,int2(0, 1)).rgb;
+ float3 lo=min(min(l,r),min(t,b)),hi=max(max(l,r),max(t,b));
+ float3 limit=min(.045,.2*(hi-lo));
+ float3 residual=c-.25*(l+r+t+b);
+ return float4(saturate(c+clamp(.48*residual,-limit,limit)),1);
+}
 float4 midpoint(V v):SV_Target{
  float3 a=lastTex.Sample(linearClamp,v.uv).rgb,b=nowTex.Sample(linearClamp,v.uv).rgb;
  float delta=dot(abs(a-b),float3(.299,.587,.114));
@@ -158,7 +171,7 @@ void mirror(HWND game, HWND out, int W, int H)
         MsgWaitForMultipleObjectsEx(0, nullptr, 32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
 }
-void run(HWND game, bool resize, bool interpolate, bool useDwm)
+void run(HWND game, bool resize, bool interpolate, bool useDwm, bool enhance)
 {
     init_apartment(apartment_type::multi_threaded);
     HWND out = nullptr;
@@ -269,9 +282,9 @@ void run(HWND game, bool resize, bool interpolate, bool useDwm)
             auto code = compileShader("vs", "vs_4_0");
             check_hresult(d->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, vs.put()));
             Ptr<ID3D11PixelShader> ps[2];
-            for (int j = 0; j < 2; j++)
+            for (int j = 0; j < (interpolate ? 2 : 1); j++)
             {
-                auto p = compileShader(j ? "midpoint" : "scale", "ps_4_0");
+                auto p = compileShader(j ? "midpoint" : enhance ? "detail" : "scale", "ps_4_0");
                 check_hresult(d->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, ps[j].put()));
             }
             D3D11_SAMPLER_DESC sd{};
@@ -516,7 +529,7 @@ void begin(HWND g)
     mixed = 0;
     errorText.clear();
     skipped = 0;
-    worker = thread(run, g, adaptive, blend, compositor);
+    worker = thread(run, g, adaptive, blend, compositor, sharp);
 }
 constexpr COLORREF bg = RGB(15, 20, 29), card = RGB(27, 35, 48), mint = RGB(107, 239, 197), ink = RGB(239, 244, 250),
                    muted = RGB(167, 184, 204);
@@ -581,19 +594,24 @@ void paint(HWND w)
         label(x + 45, 232, 145, names[i], 16, i == 2 ? bg : ink, true);
     }
     label(28, 284, 570, L"SCALING MODE", 14, muted, true);
-    const wchar_t *modes[] = {L"Windows", L"Direct3D", L"Frame blend"};
+    const wchar_t *modes[] = {L"Windows", L"Direct3D", L"Detail", L"Frame blend"};
     const wchar_t *actions[] = {L"Test game only", L"Test scaling", L"Results"};
-    int selected = compositor ? 0 : blend ? 2 : 1;
+    int selected = compositor ? 0 : blend ? 3 : sharp ? 2 : 1;
+    for (int i = 0; i < 4; ++i)
+    {
+        int x = 26 + 154 * i;
+        box(x, 310, 146, 40, i == selected ? mint : card);
+        label(x + (i == 3 ? 25 : i == 2 ? 51 : 37), 319, 125, modes[i], 16, i == selected ? bg : ink, true);
+    }
     for (int i = 0; i < 3; ++i)
     {
         int x = 26 + 206 * i;
-        box(x, 310, 196, 40, i == selected ? mint : card);
-        label(x + 41, 319, 150, modes[i], 16, i == selected ? bg : ink, true);
         box(x, 548, 196, 40, card);
         label(x + 36, 557, 156, actions[i], 16, mint, true);
     }
     label(28, 361, 608,
           compositor ? L"Uses the Windows compositor. Switch to Direct3D if the picture freezes."
+          : sharp    ? L"Mild edge sharpening. Raise the game's render scale for more actual detail."
           : blend    ? L"Experimental. Adds delay and ghosting. Pauses under heavy GPU load."
                      : L"Uses the latest captured image and limits the display queue to one frame.",
           15, muted);
@@ -604,7 +622,7 @@ void paint(HWND w)
     label(42, 448, 580, L"F8     Toggle scaling in the active game", 18, mint, true);
     label(42, 477, 580,
           fs::path(pathName).filename() == L"u4.exe"
-              ? L"Uncharted 4   /   Windowed 1280 × 720, render scale 70%, V-Sync off."
+              ? L"Uncharted 4   /   1280 × 720 windowed. Try 80–90% for clearer detail."
               : L"Use a smaller game window. Alt + Tab stops scaling.",
           15, muted);
     label(28, 520, 590, L"BENCHMARK    /    45 SECONDS", 14, muted, true);
@@ -666,8 +684,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         int segment = (x - 26) / 206;
         if (y >= 310 && y < 350)
         {
-            compositor = segment == 0;
-            blend = segment == 2;
+            int mode = (x - 26) / 154;
+            compositor = mode == 0;
+            sharp = mode == 2;
+            blend = mode == 3;
             library.save();
             statusLine = blend ? L"Use only if you have GPU headroom and can tolerate extra delay."
                                : L"Mode selected. Press F8 in the game.";
@@ -780,7 +800,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR args, int)
     GetModuleFileName(nullptr, exe, 32768);
     home = fs::path(exe).parent_path();
     compositor = wstring(args) == L"--test-dwm";
-    test = compositor || wstring(args) == L"--test" || wstring(args) == L"--test-scale";
+    sharp = wstring(args) == L"--test-detail";
+    test = sharp || compositor || wstring(args) == L"--test" || wstring(args) == L"--test-scale";
     Ptr<IDXGIFactory1> f;
     Ptr<IDXGIAdapter1> ad;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(f.put()))) && SUCCEEDED(f->EnumAdapters1(0, ad.put())))

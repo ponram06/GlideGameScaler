@@ -47,6 +47,7 @@ struct Library
         int mode = GetPrivateProfileInt(key().c_str(), L"Mode", integrated ? 0 : 1, file.c_str());
         compositor = mode == 0;
         blend = mode == 2;
+        sharp = mode == 3;
         adaptive = GetPrivateProfileInt(key().c_str(), L"Resize", 0, file.c_str()) != 0;
         erase_if(recent, [&](const auto &s) { return !_wcsicmp(s.c_str(), path.c_str()); });
         recent.insert(recent.begin(), path);
@@ -59,7 +60,7 @@ struct Library
     {
         if (file.empty() || pathName.empty())
             return;
-        WritePrivateProfileString(key().c_str(), L"Mode", compositor ? L"0" : blend ? L"2" : L"1", file.c_str());
+        WritePrivateProfileString(key().c_str(), L"Mode", compositor ? L"0" : blend ? L"2" : sharp?L"3":L"1", file.c_str());
         WritePrivateProfileString(key().c_str(), L"Resize", adaptive ? L"1" : L"0", file.c_str());
     }
     void clear()
@@ -70,6 +71,6 @@ struct Library
         recent.clear();
         pathName.clear();
         compositor = integrated;
-        blend = adaptive = false;
+        sharp = blend = adaptive = false;
     }
 } library;
