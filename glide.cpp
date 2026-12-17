@@ -705,7 +705,11 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             {
                 error_code ec;
                 fs::create_directories(home / L"runs", ec);
-                ShellExecute(w, L"open", (home / L"runs").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                auto page = home / L"runs" / L"index.html";
+                if (fs::is_regular_file(page, ec))
+                    ShellExecute(w, L"open", page.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                else
+                    statusLine = L"No results yet. Start the game and choose Test game only.";
             }
         }
         InvalidateRect(w, nullptr, FALSE);

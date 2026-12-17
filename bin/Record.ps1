@@ -1,6 +1,7 @@
 param(
  [ValidateSet('before','after','check','windows')][string]$Run='before',
  [string]$Game='u4.exe',
+ [ValidateSet('Direct3D','Detail','Blend','Windows','Control','Unspecified')][string]$Mode='Unspecified',
  [ValidateRange(3,180)][int]$Seconds=60,
  [ValidateRange(0,60)][int]$Delay=12
 )
@@ -13,6 +14,7 @@ if(!$target.Count){throw "Start $Game before recording"}
 if($target.Count -ne 1){throw "Multiple instances of $Game detected. Select one instance before recording."}
 $folder=Join-Path $PSScriptRoot ('runs\'+(Get-Date -Format yyyyMMdd-HHmmss)+'-'+$Run)
 New-Item -ItemType Directory -Path $folder | Out-Null
+if($Mode -ne 'Unspecified'){$Mode | Set-Content (Join-Path $folder 'mode.txt')}
 $raw=Join-Path $folder 'frames.csv'
 $arguments='--process_name "'+$Game+'" --process_name Glide.exe --timed '+$Seconds+' --delay '+$Delay+' --terminate_after_timed --no_console_stats --session_name Glide'+$PID+' --output_file "'+$raw+'"'
 # Only the signed recorder requests elevation. No permanent privilege changes.
@@ -40,3 +42,4 @@ if($target[0].HasExited){
 }
 if($process.ExitCode -ne 0 -or !(Test-Path $raw)){throw "PresentMon failed. Exit $($process.ExitCode)"}
 & (Join-Path $PSScriptRoot 'Report.ps1') -Folder $folder -Game $Game -Run $Run -ExpectedSeconds $Seconds
+& (Join-Path $PSScriptRoot 'History.ps1')

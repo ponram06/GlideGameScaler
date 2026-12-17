@@ -60,7 +60,12 @@ struct Library
     {
         if (file.empty() || pathName.empty())
             return;
-        WritePrivateProfileString(key().c_str(), L"Mode", compositor ? L"0" : blend ? L"2" : sharp?L"3":L"1", file.c_str());
+        WritePrivateProfileString(key().c_str(), L"Mode",
+                                  compositor ? L"0"
+                                  : blend    ? L"2"
+                                  : sharp    ? L"3"
+                                             : L"1",
+                                  file.c_str());
         WritePrivateProfileString(key().c_str(), L"Resize", adaptive ? L"1" : L"0", file.c_str());
     }
     void clear()

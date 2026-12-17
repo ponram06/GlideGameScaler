@@ -24,18 +24,22 @@ struct Recorder
             return;
         }
         wstring mode = scaled ? (compositor ? L"windows" : L"after") : L"check";
-        auto prompt =
-            wstring(L"Record ") + game +
-            L" for 45 seconds?\n\nAfter approving Intel PresentMon, return to gameplay within 18 seconds. " +
-            (scaled ? L"Press F8 once to start scaling." : L"Leave scaling off during this run.") +
-            L"\n\nA sound marks the start and end. Results stay in the local runs folder.";
+        wstring label = !scaled      ? L"Control"
+                        : compositor ? L"Windows"
+                        : sharp      ? L"Detail"
+                        : blend      ? L"Blend"
+                                     : L"Direct3D";
+        auto prompt = wstring(L"Record ") + game +
+                      L" for 45 seconds?\n\nAfter approving Intel PresentMon, return to gameplay within 18 seconds. " +
+                      (scaled ? L"Press F8 once to start scaling." : L"Leave scaling off during this run.") +
+                      L"\n\nA sound marks the start and end. Results stay in the local runs folder.";
         if (MessageBox(owner, prompt.c_str(), L"Local benchmark", MB_OKCANCEL | MB_ICONINFORMATION) != IDOK)
             return;
         wchar_t dir[MAX_PATH];
         GetSystemDirectory(dir, MAX_PATH);
         auto ps = fs::path(dir) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
         wstring args = L"\"" + ps.wstring() + L"\" -NoProfile -NonInteractive -File \"" + script.wstring() +
-                       L"\" -Game \"" + game + L"\" -Run " + mode + L" -Seconds 45 -Delay 18";
+                       L"\" -Game \"" + game + L"\" -Run " + mode + L" -Mode " + label + L" -Seconds 45 -Delay 18";
         STARTUPINFO si{sizeof(si)};
         PROCESS_INFORMATION pi{};
         if (!CreateProcess(ps.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, home.c_str(),
