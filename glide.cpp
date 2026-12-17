@@ -11,6 +11,7 @@
 #include <fstream>
 #include <map>
 #include <pdh.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <thread>
 #include <windows.graphics.capture.interop.h>
@@ -27,7 +28,7 @@ namespace fs = std::filesystem;
 using winrt::check_hresult;
 template <class T> using Ptr = winrt::com_ptr<T>;
 HWND panel, source;
-wstring gpuName, pathName, statusLine = L"Ready   /   Switch to a windowed game and press Ctrl + Alt + G.";
+wstring gpuName, pathName, statusLine = L"Ready   /   Switch to a windowed game and press F8.";
 fs::path home;
 atomic<int> gpu{-1}, frames{}, mixed{}, widthNow{}, heightNow{};
 int cpu = -1, ram = 0, gb = 0;
@@ -448,6 +449,8 @@ void run(HWND game, bool resize, bool interpolate, bool useDwm)
     PostMessage(panel, done, 0, 0);
 }
 
+#include "profiles.h"
+#include "recorder.h"
 void choose(fs::path p)
 {
     error_code ec;
@@ -480,7 +483,7 @@ void choose(fs::path p)
         p = files[n - 1];
     }
     if (!_wcsicmp(p.extension().c_str(), L".exe") && fs::is_regular_file(p, ec))
-        pathName = p;
+        library.select(p.wstring());
     else
         statusLine = L"Select a Windows executable or a game folder.";
 }
@@ -522,7 +525,7 @@ void paint(HWND w)
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(w, &ps);
     HDC h = CreateCompatibleDC(dc);
-    auto bmp = CreateCompatibleBitmap(dc, 660, 530);
+    auto bmp = CreateCompatibleBitmap(dc, 660, 660);
     auto prev = SelectObject(h, bmp);
     SetBkMode(h, TRANSPARENT);
     auto box = [&](int x, int y, int a, int b, COLORREF color) {
@@ -544,9 +547,13 @@ void paint(HWND w)
         SelectObject(h, old);
         DeleteObject(f);
     };
-    box(-10, -10, 690, 560, bg);
+    box(-10, -10, 690, 690, bg);
     label(26, 17, 150, L"Glide", 32, ink, true);
-    label(440, 28, 200, integrated ? L"INTEGRATED   /   D3D11" : L"HARDWARE   /   D3D11", 14, mint, true);
+    label(428, 28, 210,
+          recorder.process ? L"BENCHMARK   /   ACTIVE"
+          : integrated     ? L"INTEGRATED   /   LOCAL"
+                           : L"HARDWARE   /   LOCAL",
+          14, mint, true);
     label(28, 61, 610,
           gpuName + L"    /    " + to_wstring(gb) + L" GB RAM    /    " + to_wstring(GetSystemMetrics(SM_CXSCREEN)) +
               L" × " + to_wstring(GetSystemMetrics(SM_CYSCREEN)),
@@ -563,8 +570,9 @@ void paint(HWND w)
         if (vals[i] > 0)
             box(x + 16, 154, 164 * vals[i] / 100, 5, vals[i] > 90 ? RGB(255, 184, 112) : mint);
     }
-    label(28, 189, 610, pathName.empty() ? L"Drop a game EXE or folder here, or use the hotkey in game." : pathName,
+    label(28, 189, 490, pathName.empty() ? L"Drop a game EXE or folder here." : fs::path(pathName).filename().wstring(),
           16);
+    label(540, 189, 100, L"Recent  ▾", 16, mint, true);
     const wchar_t *names[] = {L"Select EXE", L"Open folder", L"Launch game"};
     for (int i = 0; i < 3; i++)
     {
@@ -572,22 +580,37 @@ void paint(HWND w)
         box(x, 222, 196, 42, i == 2 ? mint : card);
         label(x + 45, 232, 145, names[i], 16, i == 2 ? bg : ink, true);
     }
-    for (int j = 0; j < 2; j++)
+    label(28, 284, 570, L"SCALING MODE", 14, muted, true);
+    const wchar_t *modes[] = {L"Windows", L"Direct3D", L"Frame blend"};
+    const wchar_t *actions[] = {L"Test game only", L"Test scaling", L"Results"};
+    int selected = compositor ? 0 : blend ? 2 : 1;
+    for (int i = 0; i < 3; ++i)
     {
-        int y = 285 + 48 * j;
-        bool on = j ? blend : adaptive;
-        label(28, y, 510,
-              j ? L"Midpoint blend   /   experimental, adds latency" : L"Auto resize   /   resizable game windows only",
-              17);
-        box(548, y - 1, 84, 30, on ? mint : card);
-        label(573, y + 3, 50, on ? L"ON" : L"OFF", 15, on ? bg : muted, true);
+        int x = 26 + 206 * i;
+        box(x, 310, 196, 40, i == selected ? mint : card);
+        label(x + 41, 319, 150, modes[i], 16, i == selected ? bg : ink, true);
+        box(x, 548, 196, 40, card);
+        label(x + 36, 557, 156, actions[i], 16, mint, true);
     }
-    box(26, 388, 608, 76, card);
-    label(42, 398, 570, L"Ctrl + Alt + G     Toggle scaling in the active game", 18, mint, true);
-    label(42, 430, 570, L"Start in windowed mode at 1280 × 800. Alt + Tab stops scaling.", 15, muted);
-    label(28, 484, 604, active ? L"Scaling   /   " + to_wstring(widthNow) + L" × " + to_wstring(heightNow) : statusLine,
+    label(28, 361, 608,
+          compositor ? L"Uses the Windows compositor. Switch to Direct3D if the picture freezes."
+          : blend    ? L"Experimental. Adds delay and ghosting. Pauses under heavy GPU load."
+                     : L"Uses the latest captured image and limits the display queue to one frame.",
           15, muted);
-    BitBlt(dc, 0, 0, 660, 530, h, 0, 0, SRCCOPY);
+    label(28, 397, 510, compositor ? L"Fit resizable windows once at startup" : L"Adapt window size to GPU load", 17);
+    box(548, 394, 84, 30, adaptive ? mint : card);
+    label(573, 397, 50, adaptive ? L"ON" : L"OFF", 15, adaptive ? bg : muted, true);
+    box(26, 440, 608, 68, card);
+    label(42, 448, 580, L"F8     Toggle scaling in the active game", 18, mint, true);
+    label(42, 477, 580,
+          fs::path(pathName).filename() == L"u4.exe"
+              ? L"Uncharted 4   /   Windowed 1280 × 720, render scale 70%, V-Sync off."
+              : L"Use a smaller game window. Alt + Tab stops scaling.",
+          15, muted);
+    label(28, 520, 590, L"BENCHMARK    /    45 SECONDS", 14, muted, true);
+    label(28, 610, 604, active ? L"Scaling   /   " + to_wstring(widthNow) + L" × " + to_wstring(heightNow) : statusLine,
+          15, muted);
+    BitBlt(dc, 0, 0, 660, 660, h, 0, 0, SRCCOPY);
     SelectObject(h, prev);
     DeleteObject(bmp);
     DeleteDC(h);
@@ -612,6 +635,23 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
     }
     case WM_LBUTTONUP: {
         int x = LOWORD(b), y = HIWORD(b);
+        if (active || x < 26 || x >= 634)
+            return 0;
+        if (y >= 183 && y < 218 && x > 516)
+        {
+            HMENU menu = CreatePopupMenu();
+            for (size_t i = 0; i < library.recent.size(); ++i)
+                AppendMenu(menu, MF_STRING, i + 1, library.recent[i].c_str());
+            AppendMenu(menu, MF_STRING, 100, L"Clear recent list");
+            POINT pt;
+            GetCursorPos(&pt);
+            int n = TrackPopupMenu(menu, TPM_RETURNCMD, pt.x, pt.y, 0, w, nullptr);
+            DestroyMenu(menu);
+            if (n == 100)
+                library.clear();
+            else if (n)
+                choose(library.recent[n - 1]);
+        }
         if (y >= 222 && y < 264 && x >= 26 && x < 634)
         {
             int i = (x - 26) / 206;
@@ -623,10 +663,31 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
                                            fs::path(pathName).parent_path().c_str(), SW_SHOWNORMAL) <= 32)
                 statusLine = L"Launch failed. Open through the game launcher instead.";
         }
-        if (x >= 26 && x <= 632 && y >= 280 && y <= 317)
+        int segment = (x - 26) / 206;
+        if (y >= 310 && y < 350)
+        {
+            compositor = segment == 0;
+            blend = segment == 2;
+            library.save();
+            statusLine = blend ? L"Use only if you have GPU headroom and can tolerate extra delay."
+                               : L"Mode selected. Press F8 in the game.";
+        }
+        if (y >= 394 && y < 424)
+        {
             adaptive = !adaptive;
-        if (x >= 26 && x <= 632 && y >= 328 && y <= 365)
-            blend = !blend;
+            library.save();
+        }
+        if (y >= 548 && y < 588)
+        {
+            if (segment < 2)
+                recorder.start(w, segment == 1);
+            else
+            {
+                error_code ec;
+                fs::create_directories(home / L"runs", ec);
+                ShellExecute(w, L"open", (home / L"runs").c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+        }
         InvalidateRect(w, nullptr, FALSE);
         return 0;
     }
@@ -652,7 +713,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             return 0;
         }
         sample();
-        if (!IsIconic(w))
+        recorder.poll();
+        if (!IsIconic(w) && !active)
             InvalidateRect(w, nullptr, FALSE);
         return 0;
     case WM_HOTKEY: {
@@ -666,7 +728,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         GetWindowThreadProcessId(g, &pid);
         if (!g || pid == GetCurrentProcessId() || g == GetShellWindow() || g == GetDesktopWindow())
         {
-            statusLine = L"Focus the game first, then press Ctrl + Alt + G.";
+            statusLine = L"Focus the game first, then press F8.";
             return 0;
         }
         begin(g);
@@ -728,6 +790,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR args, int)
         gpuName = info.Description;
         integrated = info.DedicatedVideoMemory < 1024ULL * 1024 * 1024;
     }
+    if (!test)
+        compositor = integrated;
+    if (!test)
+    {
+        library.open();
+        if (!library.recent.empty() && !*args)
+        {
+            auto recent = library.recent.front();
+            error_code ec;
+            if (fs::is_regular_file(recent, ec) && !_wcsicmp(fs::path(recent).extension().c_str(), L".exe"))
+                library.select(recent);
+        }
+    }
     PdhOpenQuery(nullptr, 0, &query);
     PdhAddEnglishCounter(query, LR"(\GPU Engine(*)\Utilization Percentage)", 0, &counter);
     sample();
@@ -742,7 +817,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR args, int)
     wc.lpszClassName = L"GlidePanel";
     RegisterClass(&wc);
     DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT r{0, 0, 660, 530};
+    RECT r{0, 0, 660, 660};
     AdjustWindowRect(&r, style, FALSE);
     panel = CreateWindowEx(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Glide  /  Local game scaler", style, CW_USEDEFAULT,
                            CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, instance, nullptr);
@@ -750,7 +825,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR args, int)
         return 2;
     BOOL dark = TRUE;
     DwmSetWindowAttribute(panel, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
-    if (!test && !RegisterHotKey(panel, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'G'))
+    if (!test && !RegisterHotKey(panel, 1, MOD_NOREPEAT, VK_F8))
         statusLine = L"Hotkey unavailable. Close other Glide instances and restart.";
     ShowWindow(panel, SW_SHOW);
     UpdateWindow(panel);

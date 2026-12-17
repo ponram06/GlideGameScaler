@@ -7,7 +7,7 @@ Glide runs locally on Windows 11 x64. The game must render fewer pixels to free 
 
 1. Open bin/Glide.exe as a normal user. Drop a game EXE or folder on the panel, use the picker or launch through your normal launcher. A quoted path also works on the command line. Folder lookup lists up to 100 executables within five subdirectories. Choose only a trusted game executable.
 2. Choose windowed SDR at a smaller resolution. Try 1280 × 800 on a 1920 × 1200 panel or 1280 × 720 for a 16:9 game. Leave both switches off initially.
-3. Focus the actual game and press **Ctrl + Alt + G**. Repeat to stop. Alt + Tab also stops scaling. The foreground window determines what gets captured.
+3. Focus the actual game and press **F8**. Repeat to stop. Alt + Tab also stops scaling. The foreground window determines what gets captured.
 4. Prefer a controller or relative mouse input. Absolute pointer coordinates are not remapped. Stop scaling to use desktop menus.
 
 Windows Graphics Capture feeds a D3D11 bilinear shader with aspect-preserving black bars. Compatible windowed D3D11 and D3D12 games can work independently of their renderer. Exclusive fullscreen, protected content, HDR, games that suspend when covered, multi-GPU configurations and anti-cheat policies can prevent correct operation. Follow the game's rules.
@@ -25,7 +25,7 @@ Open PowerShell in this directory. Load a repeatable checkpoint and allow shader
 .\bin\Record.ps1 -Run after -Game u4.exe
 ~~~
 
-Only the Intel PresentMon recorder requests administrator rights for ETW. Approve its prompt or use an existing administrator PowerShell. Return to the game immediately. The delay is 12 seconds and the capture is 60 seconds. For the second run set the lower resolution and press Ctrl + Alt + G after returning to gameplay, within the delay. Repeat the same path and camera movement. Keep other settings and background load comparable. Repeat both runs to assess variability. For an extra control try the game's own upscaler alone.
+Only the Intel PresentMon recorder requests administrator rights for ETW. Approve its prompt or use an existing administrator PowerShell. Return to the game immediately. The delay is 12 seconds and the capture is 60 seconds. For the second run set the lower resolution and press F8 after returning to gameplay, within the delay. Repeat the same path and camera movement. Keep other settings and background load comparable. Repeat both runs to assess variability. For an extra control try the game's own upscaler alone.
 
 Files stay under bin/runs. Each run includes raw PresentMon data, available GPU samples and a summary for the most active swap chain per executable. Blank means unavailable. PresentFPS uses mean present interval as a proxy for game throughput with built-in generation off. DisplayFPS uses positive display durations. Compare the baseline game row with the scaled Glide row. Check timestamps for gaps, menus or partial runs. Never add the two rows. Mean and p99 intervals are milliseconds. System3DPercent averages the busiest 3D engine across processes. ClickEstMs is a software estimate for eligible baseline mouse clicks. External measurement is needed to establish actual input-to-panel delay through the overlay.
 
