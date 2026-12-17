@@ -1,0 +1,37 @@
+param(
+ [ValidateSet('before','after','check')][string]$Run='before',
+ [string]$Game='u4.exe',
+ [ValidateRange(3,180)][int]$Seconds=60,
+ [ValidateRange(0,60)][int]$Delay=12
+)
+$ErrorActionPreference='Stop'
+if($Game -notmatch '^[\w .()\-]+\.exe$' -or $Game.StartsWith('-')){throw 'Enter just the process filename including .exe'}
+$tool=Join-Path $PSScriptRoot 'PresentMon.exe'
+if((Get-FileHash $tool).Hash -ne '809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A'){throw 'Unexpected PresentMon version'}
+$target=@(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($Game)) -ErrorAction SilentlyContinue)
+if(!$target.Count){throw "Start $Game before recording"}
+$folder=Join-Path $PSScriptRoot ('runs\'+(Get-Date -Format yyyyMMdd-HHmmss)+'-'+$Run)
+New-Item -ItemType Directory -Path $folder | Out-Null
+$raw=Join-Path $folder 'frames.csv'
+$arguments='--process_name "'+$Game+'" --process_name Glide.exe --timed '+$Seconds+' --delay '+$Delay+' --terminate_after_timed --no_console_stats --session_name Glide'+$PID+' --output_file "'+$raw+'"'
+# Only the signed recorder requests elevation. No permanent privilege changes.
+$process=Start-Process -FilePath $tool -ArgumentList $arguments -WorkingDirectory $PSScriptRoot -Verb RunAs -WindowStyle Hidden -PassThru
+Write-Host "Return to the game now. Capture starts in $Delay seconds."
+Start-Sleep -Seconds $Delay
+if($process.HasExited){throw "Recorder stopped early. Exit $($process.ExitCode)"}
+[System.Media.SystemSounds]::Asterisk.Play()
+$gpu=@()
+$clock=[Diagnostics.Stopwatch]::StartNew()
+while(!$process.HasExited -and $clock.Elapsed.TotalSeconds -lt $Seconds){
+ try{
+  $c=(Get-Counter '\GPU Engine(*engtype_3D)\Utilization Percentage' -ErrorAction Stop).CounterSamples
+  $totals=$c | Group-Object { $_.InstanceName -replace '^pid_\d+_','' } | ForEach-Object {($_.Group | Measure-Object CookedValue -Sum).Sum}
+  if($null -ne $totals){$gpu+=[pscustomobject]@{Seconds=[math]::Round($clock.Elapsed.TotalSeconds,2);Busy3D=[math]::Min(100.0,[double]($totals|Measure-Object -Maximum).Maximum)}}
+ }catch{Start-Sleep -Milliseconds 900}
+ Start-Sleep -Milliseconds 100
+}
+if(!$process.WaitForExit(15000)){throw 'Recorder did not finish in time'}
+[System.Media.SystemSounds]::Exclamation.Play()
+if($gpu.Count){$gpu | Export-Csv (Join-Path $folder 'gpu.csv') -NoTypeInformation}
+if($process.ExitCode -ne 0 -or !(Test-Path $raw)){throw "PresentMon failed. Exit $($process.ExitCode)"}
+& (Join-Path $PSScriptRoot 'Report.ps1') -Folder $folder -Game $Game -Run $Run

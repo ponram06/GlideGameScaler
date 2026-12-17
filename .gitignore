@@ -1,0 +1,7 @@
+.sdk/
+bin/*.exe
+bin/*.obj
+bin/*.pdb
+bin/runs/
+bin/*.log
+*.zip

@@ -1,0 +1,44 @@
+param([Parameter(Mandatory)][string]$Folder,[string]$Game='u4.exe',[string]$Run='unknown')
+$ErrorActionPreference='Stop'
+function Get-Mean($Values){
+ if($Values.Count){[math]::Round(($Values | Measure-Object -Average).Average,2)}
+}
+function Get-Rate($Values){
+ if($Values.Count -ge 2){[math]::Round(1000.0/($Values | Measure-Object -Average).Average,2)}
+}
+function Get-Values($Rows,$Field){
+ foreach($r in $Rows){
+  $value=0.0
+  if([double]::TryParse($r.$Field,[Globalization.NumberStyles]::Float,[cultureinfo]::InvariantCulture,[ref]$value) -and $value -gt 0){$value}
+ }
+}
+$gpuFile=Join-Path $Folder 'gpu.csv'
+if(Test-Path $gpuFile){$busy=Get-Mean @(Import-Csv $gpuFile | ForEach-Object {[double]$_.Busy3D})}
+$data=@(Import-Csv (Join-Path $Folder 'frames.csv'))
+if(!$data.Count){throw 'No presents captured. Check the process name and game state.'}
+$results=foreach($app in @($Game,'Glide.exe') | Select-Object -Unique){
+ $chain=$data | Where-Object Application -eq $app | Group-Object ProcessID,SwapChainAddress | Sort-Object Count -Descending | Select-Object -First 1
+ if(!$chain){Write-Warning "No presents for $app";continue}
+ $rows=$chain.Group
+ $times=@(Get-Values $rows 'MsBetweenPresents' | Sort-Object)
+ $display=@(Get-Values $rows 'DisplayedTime')
+ if(!$display.Count){$display=@(Get-Values $rows 'MsBetweenDisplayChange')}
+ $clicks=@(Get-Values $rows 'MsClickToPhotonLatency')
+ if(!$clicks.Count){$clicks=@(Get-Values $rows 'ClickToPhotonLatency')}
+ [pscustomobject]@{
+ Run=$Run
+ Application=$app
+ Presents=$rows.Count
+ PresentFPS=Get-Rate $times
+ DisplayFPS=Get-Rate $display
+ MeanMs=Get-Mean $times
+ P99Ms=if($times.Count){$times[[math]::Ceiling(.99*$times.Count)-1]}
+ System3DPercent=$busy
+ ClickEstMs=if($app -ne 'Glide.exe' -and $Run -ne 'after'){Get-Mean $clicks}
+ ClickEvents=$clicks.Count
+ }
+}
+if(!$results){throw 'No matching game or scaler swap chain.'}
+$results | Export-Csv (Join-Path $Folder 'summary.csv') -NoTypeInformation
+$results | Format-List
+Write-Host "Saved $Folder"

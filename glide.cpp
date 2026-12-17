@@ -1,0 +1,690 @@
+#define NOMINMAX
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <dwmapi.h>
+#include <dxgi1_3.h>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <pdh.h>
+#include <shobjidl.h>
+#include <thread>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#include <windows.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
+using namespace winrt;
+using namespace winrt::Windows::Graphics::Capture;
+using namespace winrt::Windows::Graphics::DirectX;
+using namespace std;
+namespace fs = std::filesystem;
+using winrt::check_hresult;
+template <class T> using Ptr = winrt::com_ptr<T>;
+HWND panel, source;
+wstring gpuName, pathName, statusLine = L"Ready   /   Switch to a windowed game and press Ctrl + Alt + G.";
+fs::path home;
+atomic<int> gpu{-1}, frames{}, mixed{}, widthNow{}, heightNow{};
+int cpu = -1, ram = 0, gb = 0;
+atomic<bool> stopNow{};
+bool active = false, adaptive = false, blend = false, test = false, integrated = false;
+thread worker;
+wstring errorText;
+constexpr UINT done = WM_APP + 1;
+PDH_HQUERY query{};
+PDH_HCOUNTER counter{};
+void sample()
+{
+    MEMORYSTATUSEX mem{sizeof(mem)};
+    GlobalMemoryStatusEx(&mem);
+    ram = mem.dwMemoryLoad;
+    gb = int(round(mem.ullTotalPhys / 1073741824.));
+    static ULARGE_INTEGER prev{}, idlePrev{};
+    FILETIME i, k, u;
+    GetSystemTimes(&i, &k, &u);
+    auto val = [](FILETIME f) { return (uint64_t(f.dwHighDateTime) << 32) + f.dwLowDateTime; };
+    auto t = val(k) + val(u);
+    if (prev.QuadPart && t > prev.QuadPart)
+        cpu = int(100. - 100. * (val(i) - idlePrev.QuadPart) / (t - prev.QuadPart));
+    prev.QuadPart = t;
+    idlePrev.QuadPart = val(i);
+    gpu = -1;
+    if (!counter || PdhCollectQueryData(query))
+        return;
+    DWORD n = 0, count = 0;
+    PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &n, &count, nullptr);
+    if (!n)
+        return;
+    vector<BYTE> buf(n);
+    auto a = (PDH_FMT_COUNTERVALUE_ITEM_W *)buf.data();
+    if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &n, &count, a))
+        return;
+    map<wstring, double> engines;
+    for (DWORD j = 0; j < count; j++)
+    {
+        wstring s = a[j].szName;
+        auto pos = s.find(L"luid_");
+        if (pos != s.npos && s.find(L"engtype_3D") != s.npos && a[j].FmtValue.CStatus <= 1)
+            engines[s.substr(pos)] += a[j].FmtValue.doubleValue;
+    }
+    for (auto &[s, v] : engines)
+        gpu = max(gpu.load(), min(100, int(round(v))));
+}
+const char shader[] = R"(
+Texture2D nowTex:register(t0);
+Texture2D lastTex:register(t1);
+SamplerState linearClamp:register(s0);
+struct V{float4 p:SV_Position;float2 uv:TEXCOORD;};
+V vs(uint id:SV_VertexID){
+ V v;v.uv=float2((id<<1)&2,id&2);
+ v.p=float4(v.uv*float2(2,-2)+float2(-1,1),0,1);return v;
+}
+float4 scale(V v):SV_Target{return float4(nowTex.Sample(linearClamp,v.uv).rgb,1);}
+float4 midpoint(V v):SV_Target{
+ float3 a=lastTex.Sample(linearClamp,v.uv).rgb,b=nowTex.Sample(linearClamp,v.uv).rgb;
+ float delta=dot(abs(a-b),float3(.299,.587,.114));
+ return float4(lerp(a,b,.5*(1-smoothstep(.12,.32,delta))),1);
+}
+)";
+Ptr<ID3DBlob> compileShader(const char *entry, const char *type)
+{
+    Ptr<ID3DBlob> code, err;
+    check_hresult(D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr, entry, type,
+                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, code.put(), err.put()));
+    return code;
+}
+RECT client(HWND w)
+{
+    RECT r{};
+    GetClientRect(w, &r);
+    MapWindowPoints(w, 0, (POINT *)&r, 2);
+    return r;
+}
+void run(HWND game, bool resize, bool interpolate)
+{
+    init_apartment(apartment_type::multi_threaded);
+    HWND out = nullptr;
+    RECT original{}, expected{};
+    GetWindowRect(game, &original);
+    bool changed = false;
+    try
+    {
+        if (!GraphicsCaptureSession::IsSupported())
+            throw hresult_error(E_FAIL, L"Windows Graphics Capture unavailable.");
+        MONITORINFO mi{sizeof(mi)};
+        GetMonitorInfo(MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST), &mi);
+        RECT m = mi.rcMonitor;
+        int W = m.right - m.left, H = m.bottom - m.top;
+        if (test)
+        {
+            W = 800;
+            H = 640;
+            m.left = 0;
+            m.top = 0;
+        }
+        auto fit = [&](double factor) {
+            RECT c = client(game), r{};
+            GetWindowRect(game, &r);
+            int w = int((c.right - c.left) * factor / 2) * 2, h = int((c.bottom - c.top) * factor / 2) * 2;
+            if (w < 960 || h < 540 || !(GetWindowLong(game, GWL_STYLE) & WS_THICKFRAME) || IsZoomed(game))
+                return false;
+            int x = w + r.right - r.left - c.right + c.left, y = h + r.bottom - r.top - c.bottom + c.top;
+            if (!SetWindowPos(game, nullptr, m.left + (W - x) / 2, m.top + (H - y) / 2, x, y,
+                              SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS))
+                return false;
+            Sleep(350);
+            GetWindowRect(game, &expected);
+            changed = true;
+            return true;
+        };
+        RECT start = client(game);
+        if (resize && start.right > start.left && start.bottom > start.top)
+        {
+            double f = min((integrated ? 1280. : 1600.) / (start.right - start.left),
+                           (integrated ? 800. : 1000.) / (start.bottom - start.top));
+            if (f < .98)
+                fit(f);
+        }
+        Ptr<ID3D11Device> d;
+        Ptr<ID3D11DeviceContext> ctx;
+        check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                        nullptr, 0, D3D11_SDK_VERSION, d.put(), nullptr, ctx.put()));
+        auto dx = d.as<IDXGIDevice1>();
+        dx->SetMaximumFrameLatency(1);
+        Ptr<::IInspectable> inspect;
+        check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dx.get(), inspect.put()));
+        auto wd = inspect.as<Direct3D11::IDirect3DDevice>();
+        auto factory = get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
+        GraphicsCaptureItem item{nullptr};
+        check_hresult(factory->CreateForWindow(game, guid_of<GraphicsCaptureItem>(), put_abi(item)));
+        auto size = item.Size();
+        auto pool =
+            Direct3D11CaptureFramePool::CreateFreeThreaded(wd, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
+        auto signal = make_shared<winrt::handle>(CreateEvent(nullptr, FALSE, FALSE, nullptr));
+        auto rev = pool.FrameArrived(auto_revoke, [signal](auto &&, auto &&) { SetEvent(signal->get()); });
+        auto session = pool.CreateCaptureSession(item);
+        session.IsCursorCaptureEnabled(false);
+        out = CreateWindowEx(WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT, L"GlideOutput",
+                             L"Glide output", WS_POPUP, m.left, m.top, W, H, nullptr, nullptr, GetModuleHandle(nullptr),
+                             nullptr);
+        if (!out)
+            throw_last_error();
+        Ptr<IDXGIAdapter> adapter;
+        check_hresult(dx->GetAdapter(adapter.put()));
+        Ptr<IDXGIFactory2> fac;
+        check_hresult(adapter->GetParent(IID_PPV_ARGS(fac.put())));
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width = W;
+        desc.Height = H;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.BufferCount = 2;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        Ptr<IDXGISwapChain1> swap;
+        check_hresult(fac->CreateSwapChainForHwnd(d.get(), out, &desc, nullptr, nullptr, swap.put()));
+        Ptr<ID3D11Texture2D> back;
+        check_hresult(swap->GetBuffer(0, IID_PPV_ARGS(back.put())));
+        Ptr<ID3D11RenderTargetView> rt;
+        check_hresult(d->CreateRenderTargetView(back.get(), nullptr, rt.put()));
+        Ptr<ID3D11VertexShader> vs;
+        auto code = compileShader("vs", "vs_4_0");
+        check_hresult(d->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, vs.put()));
+        Ptr<ID3D11PixelShader> ps[2];
+        for (int j = 0; j < 2; j++)
+        {
+            auto p = compileShader(j ? "midpoint" : "scale", "ps_4_0");
+            check_hresult(d->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, ps[j].put()));
+        }
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        Ptr<ID3D11SamplerState> sampler;
+        check_hresult(d->CreateSamplerState(&sd, sampler.put()));
+        auto sm = sampler.get();
+        ctx->PSSetSamplers(0, 1, &sm);
+        ctx->VSSetShader(vs.get(), nullptr, 0);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        Ptr<ID3D11Texture2D> tex[2];
+        Ptr<ID3D11ShaderResourceView> srv[2];
+        int w = 0, h = 0, index = 0, high = 0, low = 0;
+        bool history = false, visible = false;
+        auto last = GetTickCount64(), tick = last, adjust = last;
+        double period = 0;
+        session.StartCapture();
+        while (!stopNow && IsWindow(game) && !IsIconic(game))
+        {
+            MSG msg;
+            while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
+            {
+                TranslateMessage(&msg);
+                DispatchMessage(&msg);
+            }
+            if (!test && GetForegroundWindow() != game)
+                break;
+            if (WaitForSingleObject(signal->get(), 40) != WAIT_OBJECT_0)
+            {
+                if (GetTickCount64() - last > 3000)
+                    throw hresult_error(E_FAIL, L"No new frames. Try SDR windowed mode.");
+                continue;
+            }
+            auto frame = pool.TryGetNextFrame();
+            if (!frame)
+                continue;
+            auto s = frame.ContentSize();
+            if (s.Width < 1 || s.Height < 1)
+                break;
+            if (s.Width != size.Width || s.Height != size.Height)
+            {
+                frame.Close();
+                size = s;
+                pool.Recreate(wd, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
+                history = false;
+                continue;
+            }
+            auto now = GetTickCount64();
+            double dt = double(now - last);
+            last = now;
+            period = period ? .85 * period + .15 * dt : dt;
+            if (resize && now - tick >= 1000)
+            {
+                tick = now;
+                high = gpu >= 94 ? high + 1 : 0;
+                low = gpu >= 0 && gpu < 65 && period < 27 ? low + 1 : 0;
+                if (now - adjust >= 8000 && (high >= 4 || low >= 8))
+                {
+                    adjust = now;
+                    double f = high ? .9 : 1.1;
+                    high = low = 0;
+                    if ((f < 1 || w * 1.1 <= min(W, integrated ? 1280 : 1600)) && fit(f))
+                    {
+                        history = false;
+                        continue;
+                    }
+                }
+            }
+            RECT bounds{};
+            if (FAILED(DwmGetWindowAttribute(game, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof bounds)))
+                GetWindowRect(game, &bounds);
+            auto c = client(game);
+            int x = max(0L, c.left - bounds.left), y = max(0L, c.top - bounds.top);
+            int cw = min<int>(c.right - c.left, s.Width - x), ch = min<int>(c.bottom - c.top, s.Height - y);
+            if (cw <= 0 || ch <= 0)
+                continue;
+            if (cw != w || ch != h)
+            {
+                widthNow = w = cw;
+                heightNow = h = ch;
+                history = false;
+                index = 0;
+                D3D11_TEXTURE2D_DESC td{};
+                td.Width = w;
+                td.Height = h;
+                td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+                td.Format = desc.Format;
+                td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                for (int j = 0; j < (interpolate ? 2 : 1); j++)
+                {
+                    srv[j] = nullptr;
+                    tex[j] = nullptr;
+                    check_hresult(d->CreateTexture2D(&td, nullptr, tex[j].put()));
+                    check_hresult(d->CreateShaderResourceView(tex[j].get(), nullptr, srv[j].put()));
+                }
+                float f = min(float(W) / w, float(H) / h);
+                D3D11_VIEWPORT vp{(W - f * w) / 2, (H - f * h) / 2, f * w, f * h, 0, 1};
+                ctx->RSSetViewports(1, &vp);
+            }
+            Ptr<ID3D11Texture2D> src;
+            check_hresult(frame.Surface()
+                              .as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>()
+                              ->GetInterface(IID_PPV_ARGS(src.put())));
+            D3D11_BOX box{UINT(x), UINT(y), 0, UINT(x + w), UINT(y + h), 1};
+            ctx->CopySubresourceRegion(tex[index].get(), 0, 0, 0, 0, src.get(), 0, &box);
+            frame.Close();
+            if (!visible)
+            {
+                ShowWindow(out, SW_SHOWNOACTIVATE);
+                visible = true;
+            }
+            auto draw = [&](int mid) {
+                auto target = rt.get();
+                ctx->OMSetRenderTargets(1, &target, nullptr);
+                float black[4] = {0, 0, 0, 1};
+                ctx->ClearRenderTargetView(target, black);
+                ID3D11ShaderResourceView *views[] = {srv[index].get(), srv[1 - index].get()};
+                ctx->PSSetShaderResources(0, 2, views);
+                ctx->PSSetShader(ps[mid].get(), nullptr, 0);
+                ctx->Draw(3, 0);
+                views[0] = views[1] = nullptr;
+                ctx->PSSetShaderResources(0, 2, views);
+                check_hresult(swap->Present(1, 0));
+            };
+            if (interpolate && history && (test || (gpu >= 0 && gpu < 82)) && dt >= 18 && dt <= 65 &&
+                abs(dt - period) < period * .36)
+            {
+                draw(1);
+                mixed++;
+                auto due = now + DWORD(period * .5);
+                auto t = GetTickCount64();
+                if (due > t)
+                    Sleep(DWORD(due - t));
+            }
+            draw(0);
+            frames++;
+            history = true;
+            if (interpolate)
+                index ^= 1;
+        }
+        session.Close();
+        rev.revoke();
+        pool.Close();
+    }
+    catch (hresult_error const &e)
+    {
+        errorText = e.message().c_str();
+    }
+    catch (...)
+    {
+        errorText = L"Capture failed.";
+    }
+    if (out)
+        DestroyWindow(out);
+    RECT r{};
+    if (changed && GetWindowRect(game, &r) && EqualRect(&r, &expected))
+        SetWindowPos(game, nullptr, original.left, original.top, original.right - original.left,
+                     original.bottom - original.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    uninit_apartment();
+    PostMessage(panel, done, 0, 0);
+}
+
+void choose(fs::path p)
+{
+    error_code ec;
+    if (fs::is_directory(p, ec))
+    {
+        vector<fs::path> files;
+        for (fs::recursive_directory_iterator it(p, fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end && files.size() < 100; it.increment(ec))
+        {
+            if (it.depth() >= 5)
+                it.disable_recursion_pending();
+            auto f = it->path();
+            if (!_wcsicmp(f.extension().c_str(), L".exe"))
+                files.push_back(f);
+        }
+        if (files.empty())
+        {
+            statusLine = L"No executable found. Select the game EXE directly.";
+            return;
+        }
+        HMENU menu = CreatePopupMenu();
+        for (size_t i = 0; i < files.size(); i++)
+            AppendMenu(menu, MF_STRING, i + 1, files[i].lexically_relative(p).c_str());
+        POINT pt;
+        GetCursorPos(&pt);
+        int n = TrackPopupMenu(menu, TPM_RETURNCMD, pt.x, pt.y, 0, panel, nullptr);
+        DestroyMenu(menu);
+        if (!n)
+            return;
+        p = files[n - 1];
+    }
+    if (!_wcsicmp(p.extension().c_str(), L".exe") && fs::is_regular_file(p, ec))
+        pathName = p;
+    else
+        statusLine = L"Select a Windows executable or a game folder.";
+}
+void browse(bool folder)
+{
+    Ptr<IFileOpenDialog> dlg;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(dlg.put()))))
+        return;
+    DWORD flags;
+    dlg->GetOptions(&flags);
+    dlg->SetOptions(flags | FOS_FORCEFILESYSTEM | (folder ? FOS_PICKFOLDERS : 0));
+    COMDLG_FILTERSPEC filter{L"Game executable", L"*.exe"};
+    if (!folder)
+        dlg->SetFileTypes(1, &filter);
+    Ptr<IShellItem> item;
+    PWSTR p{};
+    if (SUCCEEDED(dlg->Show(panel)) && SUCCEEDED(dlg->GetResult(item.put())) &&
+        SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &p)))
+    {
+        choose(p);
+        CoTaskMemFree(p);
+    }
+}
+void begin(HWND g)
+{
+    source = g;
+    stopNow = false;
+    active = true;
+    frames = 0;
+    mixed = 0;
+    errorText.clear();
+    worker = thread(run, g, adaptive, blend);
+}
+constexpr COLORREF bg = RGB(15, 20, 29), card = RGB(27, 35, 48), mint = RGB(107, 239, 197), ink = RGB(239, 244, 250),
+                   muted = RGB(167, 184, 204);
+void paint(HWND w)
+{
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(w, &ps);
+    HDC h = CreateCompatibleDC(dc);
+    auto bmp = CreateCompatibleBitmap(dc, 660, 530);
+    auto prev = SelectObject(h, bmp);
+    SetBkMode(h, TRANSPARENT);
+    auto box = [&](int x, int y, int a, int b, COLORREF color) {
+        auto brush = CreateSolidBrush(color);
+        auto old = SelectObject(h, brush);
+        auto pen = SelectObject(h, GetStockObject(NULL_PEN));
+        RoundRect(h, x, y, x + a, y + b, 14, 14);
+        SelectObject(h, old);
+        SelectObject(h, pen);
+        DeleteObject(brush);
+    };
+    auto label = [&](int x, int y, int width, wstring s, int size = 16, COLORREF color = ink, bool bold = false) {
+        auto f = CreateFont(-size, 0, 0, 0, bold ? 600 : 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                            L"Segoe UI");
+        auto old = SelectObject(h, f);
+        SetTextColor(h, color);
+        RECT r{x, y, x + width, y + size + 9};
+        DrawText(h, s.c_str(), -1, &r, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(h, old);
+        DeleteObject(f);
+    };
+    box(-10, -10, 690, 560, bg);
+    label(26, 17, 150, L"Glide", 32, ink, true);
+    label(440, 28, 200, integrated ? L"INTEGRATED   /   D3D11" : L"HARDWARE   /   D3D11", 14, mint, true);
+    label(28, 61, 610,
+          gpuName + L"    /    " + to_wstring(gb) + L" GB RAM    /    " + to_wstring(GetSystemMetrics(SM_CXSCREEN)) +
+              L" × " + to_wstring(GetSystemMetrics(SM_CYSCREEN)),
+          16, muted);
+    int vals[] = {cpu, gpu.load(), ram};
+    const wchar_t *keys[] = {L"CPU", L"GPU  3D", L"RAM"};
+    for (int i = 0; i < 3; i++)
+    {
+        int x = 26 + 206 * i;
+        box(x, 100, 196, 70, card);
+        label(x + 16, 120, 90, keys[i], 15, muted, true);
+        label(x + 108, 113, 86, vals[i] < 0 ? L"—" : to_wstring(vals[i]) + L"%", 24, ink, true);
+        box(x + 16, 154, 164, 5, bg);
+        if (vals[i] > 0)
+            box(x + 16, 154, 164 * vals[i] / 100, 5, vals[i] > 90 ? RGB(255, 184, 112) : mint);
+    }
+    label(28, 189, 610, pathName.empty() ? L"Drop a game EXE or folder here, or use the hotkey in game." : pathName,
+          16);
+    const wchar_t *names[] = {L"Select EXE", L"Open folder", L"Launch game"};
+    for (int i = 0; i < 3; i++)
+    {
+        int x = 26 + i * 206;
+        box(x, 222, 196, 42, i == 2 ? mint : card);
+        label(x + 45, 232, 145, names[i], 16, i == 2 ? bg : ink, true);
+    }
+    for (int j = 0; j < 2; j++)
+    {
+        int y = 285 + 48 * j;
+        bool on = j ? blend : adaptive;
+        label(28, y, 510,
+              j ? L"Midpoint blend   /   experimental, adds latency" : L"Auto resize   /   resizable game windows only",
+              17);
+        box(548, y - 1, 84, 30, on ? mint : card);
+        label(573, y + 3, 50, on ? L"ON" : L"OFF", 15, on ? bg : muted, true);
+    }
+    box(26, 388, 608, 76, card);
+    label(42, 398, 570, L"Ctrl + Alt + G     Toggle scaling in the active game", 18, mint, true);
+    label(42, 430, 570, L"Start in windowed mode at 1280 × 800. Alt + Tab stops scaling.", 15, muted);
+    label(28, 484, 604, active ? L"Scaling   /   " + to_wstring(widthNow) + L" × " + to_wstring(heightNow) : statusLine,
+          15, muted);
+    BitBlt(dc, 0, 0, 660, 530, h, 0, 0, SRCCOPY);
+    SelectObject(h, prev);
+    DeleteObject(bmp);
+    DeleteDC(h);
+    EndPaint(w, &ps);
+}
+LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
+{
+    switch (msg)
+    {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        paint(w);
+        return 0;
+    case WM_DROPFILES: {
+        wchar_t file[32768];
+        if (DragQueryFile((HDROP)a, 0, file, 32768))
+            choose(file);
+        DragFinish((HDROP)a);
+        InvalidateRect(w, nullptr, FALSE);
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        int x = LOWORD(b), y = HIWORD(b);
+        if (y >= 222 && y < 264 && x >= 26 && x < 634)
+        {
+            int i = (x - 26) / 206;
+            if (i < 2)
+                browse(i == 1);
+            else if (pathName.empty())
+                browse(false);
+            else if ((INT_PTR)ShellExecute(w, L"open", pathName.c_str(), nullptr,
+                                           fs::path(pathName).parent_path().c_str(), SW_SHOWNORMAL) <= 32)
+                statusLine = L"Launch failed. Open through the game launcher instead.";
+        }
+        if (x >= 26 && x <= 632 && y >= 280 && y <= 317)
+            adaptive = !adaptive;
+        if (x >= 26 && x <= 632 && y >= 328 && y <= 365)
+            blend = !blend;
+        InvalidateRect(w, nullptr, FALSE);
+        return 0;
+    }
+    case WM_TIMER:
+        if (test && a == 4)
+        {
+            KillTimer(w, 4);
+            begin(w);
+            return 0;
+        }
+        if (test && a == 2)
+        {
+            if (GetTickCount64() % 100 < 50)
+                statusLine = L"Capture test";
+            else
+                statusLine = L"Frame test";
+            InvalidateRect(w, nullptr, FALSE);
+            return 0;
+        }
+        if (test && a == 3)
+        {
+            stopNow = true;
+            return 0;
+        }
+        sample();
+        if (!IsIconic(w))
+            InvalidateRect(w, nullptr, FALSE);
+        return 0;
+    case WM_HOTKEY: {
+        if (active)
+        {
+            stopNow = true;
+            return 0;
+        }
+        HWND g = GetForegroundWindow();
+        DWORD pid = 0;
+        GetWindowThreadProcessId(g, &pid);
+        if (!g || pid == GetCurrentProcessId() || g == GetShellWindow() || g == GetDesktopWindow())
+        {
+            statusLine = L"Focus the game first, then press Ctrl + Alt + G.";
+            return 0;
+        }
+        begin(g);
+        return 0;
+    }
+    case done:
+        worker.join();
+        active = false;
+        statusLine = errorText.empty() ? L"Stopped   /   " + to_wstring(frames) + L" captured frames, " +
+                                             to_wstring(mixed) + L" blends submitted"
+                                       : errorText;
+        if (test)
+        {
+            wofstream log(home / L"test.log");
+            log << statusLine << L"  " << widthNow << L"x" << heightNow << L" GPU " << gpu << endl;
+            DestroyWindow(w);
+        }
+        return 0;
+    case WM_DESTROY:
+        stopNow = true;
+        if (worker.joinable())
+            worker.join();
+        PostQuitMessage(test && (frames < 5 || mixed < 1 || !errorText.empty()) ? 1 : 0);
+        return 0;
+    }
+    return DefWindowProc(w, msg, a, b);
+}
+LRESULT CALLBACK outputProc(HWND w, UINT msg, WPARAM a, LPARAM b)
+{
+    if (msg == WM_NCHITTEST)
+        return HTTRANSPARENT;
+    if (msg == WM_MOUSEACTIVATE)
+        return MA_NOACTIVATE;
+    if (msg == WM_CLOSE)
+    {
+        stopNow = true;
+        return 0;
+    }
+    return DefWindowProc(w, msg, a, b);
+}
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR args, int)
+{
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    init_apartment(apartment_type::single_threaded);
+    wchar_t exe[32768];
+    GetModuleFileName(nullptr, exe, 32768);
+    home = fs::path(exe).parent_path();
+    test = wstring(args) == L"--test";
+    Ptr<IDXGIFactory1> f;
+    Ptr<IDXGIAdapter1> ad;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(f.put()))) && SUCCEEDED(f->EnumAdapters1(0, ad.put())))
+    {
+        DXGI_ADAPTER_DESC1 info{};
+        ad->GetDesc1(&info);
+        gpuName = info.Description;
+        integrated = info.DedicatedVideoMemory < 1024ULL * 1024 * 1024;
+    }
+    PdhOpenQuery(nullptr, 0, &query);
+    PdhAddEnglishCounter(query, LR"(\GPU Engine(*)\Utilization Percentage)", 0, &counter);
+    sample();
+    WNDCLASS wc{};
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpfnWndProc = outputProc;
+    wc.lpszClassName = L"GlideOutput";
+    RegisterClass(&wc);
+    wc.lpfnWndProc = proc;
+    wc.lpszClassName = L"GlidePanel";
+    RegisterClass(&wc);
+    DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    RECT r{0, 0, 660, 530};
+    AdjustWindowRect(&r, style, FALSE);
+    panel = CreateWindowEx(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Glide  /  Local game scaler", style, CW_USEDEFAULT,
+                           CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, instance, nullptr);
+    if (!panel)
+        return 2;
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(panel, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
+    if (!test && !RegisterHotKey(panel, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'G'))
+        statusLine = L"Hotkey unavailable. Close other Glide instances and restart.";
+    ShowWindow(panel, SW_SHOW);
+    UpdateWindow(panel);
+    SetTimer(panel, 1, 1000, nullptr);
+    if (test)
+    {
+        blend = true;
+        SetTimer(panel, 2, 40, nullptr);
+        SetTimer(panel, 3, 3500, nullptr);
+        SetTimer(panel, 4, 500, nullptr);
+    }
+    else if (*args)
+    {
+        int n;
+        auto v = CommandLineToArgvW(GetCommandLineW(), &n);
+        if (n > 1)
+            choose(v[1]);
+        LocalFree(v);
+    }
+    MSG msg;
+    while (GetMessage(&msg, nullptr, 0, 0) > 0)
+    {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
+    }
+    if (query)
+        PdhCloseQuery(query);
+    uninit_apartment();
+    return int(msg.wParam);
+}
