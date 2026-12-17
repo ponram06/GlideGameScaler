@@ -1,5 +1,5 @@
 param(
- [ValidateSet('before','after','check')][string]$Run='before',
+ [ValidateSet('before','after','check','windows')][string]$Run='before',
  [string]$Game='u4.exe',
  [ValidateRange(3,180)][int]$Seconds=60,
  [ValidateRange(0,60)][int]$Delay=12

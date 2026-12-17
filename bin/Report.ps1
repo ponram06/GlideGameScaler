@@ -48,17 +48,18 @@ $results=foreach($app in @($Game,'Glide.exe') | Select-Object -Unique){
  SpanSeconds=$span
  Coverage=if($span -lt .95*$ExpectedSeconds){'Partial'}else{'Complete'}
  PresentFPS=Get-Rate $times
- DisplayFPS=Get-Rate $display
- DisplayP99Ms=if($sortedDisplay.Count){$sortedDisplay[[math]::Ceiling(.99*$sortedDisplay.Count)-1]}
- DisplayIntervals=$display.Count
- DisplayOver50Ms=@($display | Where-Object {$_ -gt 50}).Count
+ Output=if($Run -eq 'windows'){'DWM - output untracked'}elseif($app -eq 'Glide.exe'){'Scaler'}elseif($overlay.Count){'Covered game'}else{'Game'}
+ DisplayFPS=if($Run -ne 'windows'){Get-Rate $display}
+ DisplayP99Ms=if($Run -ne 'windows' -and $sortedDisplay.Count){$sortedDisplay[[math]::Ceiling(.99*$sortedDisplay.Count)-1]}
+ DisplayIntervals=if($Run -ne 'windows'){$display.Count}
+ DisplayOver50Ms=if($Run -ne 'windows'){@($display | Where-Object {$_ -gt 50}).Count}
  MeanMs=Get-Mean $times
  P99Ms=if($times.Count){$times[[math]::Ceiling(.99*$times.Count)-1]}
  System3DPercent=$busy
  MeanGpuBusyMs=Get-Mean $render
  ProcessInputEstimateMs=Get-Mean $inputs
  InputSamples=$inputs.Count
- ClickEstMs=if($app -ne 'Glide.exe' -and $Run -ne 'after'){Get-Mean $clicks}
+ ClickEstMs=if($app -ne 'Glide.exe' -and $Run -in 'before','check'){Get-Mean $clicks}
  ClickEvents=$clicks.Count
  }
 }
