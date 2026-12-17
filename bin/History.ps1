@@ -5,7 +5,7 @@ function Show-Value($v){
  [Net.WebUtility]::HtmlEncode([string]$v)
 }
 $items=foreach($dir in Get-ChildItem -LiteralPath $Root -Directory | Sort-Object Name -Descending){
- if($dir.Name -notmatch '^\d{8}-\d{6}-(before|after|windows|check)$'){continue}
+ if($dir.Name -notmatch '^\d{8}-\d{6}-(before|after|windows|display|check)$'){continue}
  $csv=Join-Path $dir.FullName 'summary.csv'
  if(!(Test-Path $csv) -or (Test-Path (Join-Path $dir.FullName 'incomplete.txt'))){continue}
  $data=@(Import-Csv -LiteralPath $csv)
@@ -16,7 +16,7 @@ $items=foreach($dir in Get-ChildItem -LiteralPath $Root -Directory | Sort-Object
  if($game.Run -eq 'windows'){$output=$null}
  $name=Show-Value $game.Application
  $date=[datetime]::ParseExact($dir.Name.Substring(0,15),'yyyyMMdd-HHmmss',[cultureinfo]::InvariantCulture).ToString('dd MMM HH:mm')
- $mode=switch($game.Run){'before'{'Baseline'} 'check'{'Game only'} 'windows'{'Windows'} 'after'{'Capture'}}
+ $mode=switch($game.Run){'before'{'Baseline'} 'check'{'Game only'} 'windows'{'Windows'} 'display'{'Display'} 'after'{'Capture'}}
  $profile=Join-Path $dir.FullName 'mode.txt'
  if(Test-Path $profile){$mode=Show-Value (Get-Content $profile -First 1)}
  $warning=''

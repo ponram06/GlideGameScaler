@@ -1,5 +1,6 @@
 #pragma once
 // Game paths stay in LocalAppData. A profile is applied only when a game is selected.
+
 struct Library
 {
     fs::path file;
@@ -39,34 +40,54 @@ struct Library
             id = (id ^ towlower(ch)) * 1099511628211ull;
         return L"Game" + to_wstring(id);
     }
+    void resetDefaults()
+    {
+        scaleMode = ScaleMode::FSR1;
+        adaptive = false;
+        sceneryBoost = true;
+        sharpLevel = 1;
+        targetFps = defaultTargetFps();
+        gameBoost = true;
+        showHud = true;
+    }
     void select(const wstring &path)
     {
         pathName = path;
-        if (file.empty())
-            return;
-        int mode = GetPrivateProfileInt(key().c_str(), L"Mode", integrated ? 0 : 1, file.c_str());
-        compositor = mode == 0;
-        blend = mode == 2;
-        sharp = mode == 3;
-        adaptive = GetPrivateProfileInt(key().c_str(), L"Resize", 0, file.c_str()) != 0;
+        resetDefaults();
+        if (!file.empty())
+        {
+            int m = GetPrivateProfileInt(key().c_str(), L"ModeV2", -1, file.c_str());
+            if (m >= 0 && m <= 4)
+                scaleMode = ScaleMode(m);
+            adaptive = GetPrivateProfileInt(key().c_str(), L"Resize", 0, file.c_str()) != 0;
+            sceneryBoost = GetPrivateProfileInt(key().c_str(), L"Scenery", 1, file.c_str()) != 0;
+            sharpLevel = clamp<int>(GetPrivateProfileInt(key().c_str(), L"Sharpness", 1, file.c_str()), 0, 2);
+            int tf = GetPrivateProfileInt(key().c_str(), L"TargetFps", defaultTargetFps(), file.c_str());
+            targetFps = (tf == 30 || tf == 36 || tf == 40 || tf == 45 || tf == 60) ? tf : defaultTargetFps();
+            gameBoost = GetPrivateProfileInt(key().c_str(), L"GameBoost", 1, file.c_str()) != 0;
+            showHud = GetPrivateProfileInt(key().c_str(), L"Hud", 1, file.c_str()) != 0;
+        }
         erase_if(recent, [&](const auto &s) { return !_wcsicmp(s.c_str(), path.c_str()); });
         recent.insert(recent.begin(), path);
         if (recent.size() > 10)
             recent.resize(10);
-        for (size_t i = 0; i < recent.size(); ++i)
-            WritePrivateProfileString(L"Library", to_wstring(i).c_str(), recent[i].c_str(), file.c_str());
+        if (!file.empty())
+        {
+            for (size_t i = 0; i < recent.size(); ++i)
+                WritePrivateProfileString(L"Library", to_wstring(i).c_str(), recent[i].c_str(), file.c_str());
+        }
     }
     void save()
     {
         if (file.empty() || pathName.empty())
             return;
-        WritePrivateProfileString(key().c_str(), L"Mode",
-                                  compositor ? L"0"
-                                  : blend    ? L"2"
-                                  : sharp    ? L"3"
-                                             : L"1",
-                                  file.c_str());
+        WritePrivateProfileString(key().c_str(), L"ModeV2", to_wstring(int(scaleMode)).c_str(), file.c_str());
         WritePrivateProfileString(key().c_str(), L"Resize", adaptive ? L"1" : L"0", file.c_str());
+        WritePrivateProfileString(key().c_str(), L"Scenery", sceneryBoost ? L"1" : L"0", file.c_str());
+        WritePrivateProfileString(key().c_str(), L"Sharpness", to_wstring(sharpLevel).c_str(), file.c_str());
+        WritePrivateProfileString(key().c_str(), L"TargetFps", to_wstring(targetFps).c_str(), file.c_str());
+        WritePrivateProfileString(key().c_str(), L"GameBoost", gameBoost ? L"1" : L"0", file.c_str());
+        WritePrivateProfileString(key().c_str(), L"Hud", showHud ? L"1" : L"0", file.c_str());
     }
     void clear()
     {
@@ -75,7 +96,6 @@ struct Library
         WritePrivateProfileString(L"Library", nullptr, nullptr, file.c_str());
         recent.clear();
         pathName.clear();
-        compositor = integrated;
-        sharp = blend = adaptive = false;
+        resetDefaults();
     }
 } gameLibrary;

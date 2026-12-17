@@ -1,7 +1,7 @@
 param(
- [ValidateSet('before','after','check','windows')][string]$Run='before',
+ [ValidateSet('before','after','check','windows','display')][string]$Run='before',
  [string]$Game='u4.exe',
- [ValidateSet('Direct3D','Detail','Blend','Windows','Control','Unspecified')][string]$Mode='Unspecified',
+ [ValidateSet('FSR1','FastSharp','Flow','Display','Windows','Direct3D','Detail','Blend','Control','Unspecified')][string]$Mode='Unspecified',
  [ValidateRange(3,180)][int]$Seconds=60,
  [ValidateRange(0,60)][int]$Delay=12
 )

@@ -23,12 +23,16 @@ struct Recorder
             statusLine = L"Keep Record.ps1 and PresentMon.exe beside Glide.exe.";
             return;
         }
-        wstring mode = scaled ? (compositor ? L"windows" : L"after") : L"check";
-        wstring label = !scaled      ? L"Control"
-                        : compositor ? L"Windows"
-                        : sharp      ? L"Detail"
-                        : blend      ? L"Blend"
-                                     : L"Direct3D";
+        wstring mode = !scaled                              ? L"check"
+                       : scaleMode == ScaleMode::Windows    ? L"windows"
+                       : scaleMode == ScaleMode::Display    ? L"display"
+                                                            : L"after";
+        wstring label = !scaled                             ? L"Control"
+                        : scaleMode == ScaleMode::FSR1      ? L"FSR1"
+                        : scaleMode == ScaleMode::FastSharp ? L"FastSharp"
+                        : scaleMode == ScaleMode::Flow      ? L"Flow"
+                        : scaleMode == ScaleMode::Display   ? L"Display"
+                                                            : L"Windows";
         auto prompt = wstring(L"Record ") + game +
                       L" for 45 seconds?\n\nAfter approving Intel PresentMon, return to gameplay within 18 seconds. " +
                       (scaled ? L"Press F8 once to start scaling." : L"Leave scaling off during this run.") +
