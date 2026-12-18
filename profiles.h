@@ -42,10 +42,10 @@ struct Library
     }
     void resetDefaults()
     {
-        scaleMode = ScaleMode::FSR1;
+        scaleMode = integrated ? ScaleMode::FastSharp : ScaleMode::FSR1;
         adaptive = false;
         sceneryBoost = true;
-        antiShimmer = true;
+        antiShimmer = !integrated;
         sharpLevel = 1;
         targetFps = defaultTargetFps();
         gameBoost = true;
@@ -58,10 +58,10 @@ struct Library
         wstring fn = path.empty() ? L"" : fs::path(path).filename().wstring();
         for (auto &ch : fn)
             ch = towlower(ch);
-        // On integrated graphics, FSR 1.0 + Scenery Boost + Game Boost delivers crisp clarity & responsive pacing.
-        scaleMode = ScaleMode::FSR1;
+        // On integrated GPUs, 1-pass Fast Sharp (Catmull-Rom + CAS) saves ~65% memory bandwidth vs multi-pass.
+        scaleMode = integrated ? ScaleMode::FastSharp : ScaleMode::FSR1;
         sceneryBoost = true;
-        antiShimmer = true;
+        antiShimmer = !integrated;
         sharpLevel = 1;
         gameBoost = true;
         showHud = true;

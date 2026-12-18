@@ -49,7 +49,7 @@ inline const vector<HitBox> &layoutHits()
 
         v.push_back({HIT_EXE, {42, 228, 260, 266}});
         v.push_back({HIT_FOLDER, {284, 228, 502, 266}});
-        v.push_back({HIT_LAUNCH, {526, 228, 738, 266}});
+        v.push_back({HIT_LAUNCH, {526, 228, 744, 266}});
 
         for (int i = 0; i < 5; ++i)
         {
@@ -318,8 +318,14 @@ struct PanelUi
                 roundBox(sx, sy, sw, sh, 12, cCard, cBorder);
                 text(sx + 12, sy + 5, 110, 18, L"LOAD TREND", fmtSmall.get(), cMuted);
                 text(sx + 122, sy + 5, 96, 18, L"CPU  /  GPU", fmtSmallRight.get(), cMint);
-                drawSparkline(sx, sy, sw, sh, cpuHist, cCyan, 0.14f);
-                drawSparkline(sx, sy, sw, sh, gpuHist, cMint, 0.18f);
+                vector<int> cSnap, gSnap;
+                {
+                    lock_guard<mutex> lk(histMutex);
+                    cSnap = cpuHist;
+                    gSnap = gpuHist;
+                }
+                drawSparkline(sx, sy, sw, sh, cSnap, cCyan, 0.14f);
+                drawSparkline(sx, sy, sw, sh, gSnap, cMint, 0.18f);
             }
 
             // Game Library Card
@@ -456,9 +462,10 @@ struct PanelUi
                     foot += L"  •  Game " + to_wstring(liveGameFps) + L" / Out " + to_wstring(liveOutFps) + L" FPS (" +
                             to_wstring(liveFrameMs) + L" ms)";
             }
-            else if (freeGbTenths < 15 && statusLine.find(L"Ready") == 0)
+            else if (freeGbTenths < 16 && statusLine.find(L"Ready") == 0)
             {
-                foot = L"Low free RAM (" + freeStr + L") — close unused apps so games don't page-stutter.";
+                foot = L"Low free RAM (" + freeStr +
+                       L") — close unused apps or use Display mode to avoid 1-2 FPS pagefile stutters.";
             }
             text(42, 702, 696, 44, foot, fmtLabel.get(), active ? cMint : (freeGbTenths < 15 ? cAmber : cMuted));
 

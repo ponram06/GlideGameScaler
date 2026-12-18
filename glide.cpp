@@ -64,7 +64,10 @@ int cpu = -1, ram = 0, gb = 0, freeGbTenths = 0, displayHz = 60, cpuCores = 0;
 bool active = false, integrated = false;
 
 static constexpr int kHistCap = 60;
+mutex histMutex;
 vector<int> cpuHist, gpuHist;
+thread telemetryThread;
+atomic<bool> telemetryStop{};
 HICON gameIcon = nullptr;
 bool inTray = false;
 int hoverId = 0;
@@ -209,17 +212,35 @@ void sample()
         }
     }
 
-    if (cpu >= 0)
+    DEVMODEW curDm{};
+    curDm.dmSize = sizeof(curDm);
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &curDm) && curDm.dmDisplayFrequency > 0)
+        displayHz = int(curDm.dmDisplayFrequency);
+
     {
-        cpuHist.push_back(cpu);
-        if (cpuHist.size() > kHistCap)
-            cpuHist.erase(cpuHist.begin());
+        lock_guard<mutex> lk(histMutex);
+        if (cpu >= 0)
+        {
+            cpuHist.push_back(cpu);
+            if (cpuHist.size() > kHistCap)
+                cpuHist.erase(cpuHist.begin());
+        }
+        if (gpu >= 0)
+        {
+            gpuHist.push_back(gpu.load());
+            if (gpuHist.size() > kHistCap)
+                gpuHist.erase(gpuHist.begin());
+        }
     }
-    if (gpu >= 0)
+}
+
+void telemetryLoop()
+{
+    while (!telemetryStop)
     {
-        gpuHist.push_back(gpu.load());
-        if (gpuHist.size() > kHistCap)
-            gpuHist.erase(gpuHist.begin());
+        sample();
+        for (int s = 0; s < 10 && !telemetryStop; ++s)
+            Sleep(100);
     }
 }
 
@@ -274,7 +295,8 @@ struct BoostGuard
     {
         timerSet = (timeBeginPeriod(1) == TIMERR_NOERROR);
         oldSelfPriority = GetPriorityClass(GetCurrentProcess());
-        SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+        // Use ABOVE_NORMAL on Glide so compositor & DWM stay responsive without starving the game.
+        SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
         disableEcoQos(GetCurrentProcess());
         DWORD taskIdx = 0;
         mmcssTask = AvSetMmThreadCharacteristicsW(L"Games", &taskIdx);
@@ -282,16 +304,21 @@ struct BoostGuard
         if (boostGameFlag && !test)
         {
             execStateSet = (SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) != 0);
-            GUID *curGuid = nullptr;
-            if (PowerGetActiveScheme(nullptr, &curGuid) == ERROR_SUCCESS && curGuid)
+            // Only switch system power plan when on discrete GPU; on shared-TDP laptops,
+            // boosting all CPU threads can starve the integrated GPU and cause thermal drops.
+            if (!integrated)
             {
-                if (*curGuid != GUID_MIN_POWER_SAVINGS)
+                GUID *curGuid = nullptr;
+                if (PowerGetActiveScheme(nullptr, &curGuid) == ERROR_SUCCESS && curGuid)
                 {
-                    savedPowerScheme = *curGuid;
-                    if (PowerSetActiveScheme(nullptr, &GUID_MIN_POWER_SAVINGS) == ERROR_SUCCESS)
-                        hasSavedPowerScheme = true;
+                    if (*curGuid != GUID_MIN_POWER_SAVINGS)
+                    {
+                        savedPowerScheme = *curGuid;
+                        if (PowerSetActiveScheme(nullptr, &GUID_MIN_POWER_SAVINGS) == ERROR_SUCCESS)
+                            hasSavedPowerScheme = true;
+                    }
+                    LocalFree(curGuid);
                 }
-                LocalFree(curGuid);
             }
 
             DWORD pid = 0;
@@ -302,11 +329,14 @@ struct BoostGuard
                 if (gameProc)
                 {
                     disableEcoQos(gameProc.get());
-                    oldGamePriority = GetPriorityClass(gameProc.get());
-                    if (oldGamePriority == NORMAL_PRIORITY_CLASS || oldGamePriority == BELOW_NORMAL_PRIORITY_CLASS)
+                    if (!integrated)
                     {
-                        if (SetPriorityClass(gameProc.get(), ABOVE_NORMAL_PRIORITY_CLASS))
-                            boostedGame = true;
+                        oldGamePriority = GetPriorityClass(gameProc.get());
+                        if (oldGamePriority == NORMAL_PRIORITY_CLASS || oldGamePriority == BELOW_NORMAL_PRIORITY_CLASS)
+                        {
+                            if (SetPriorityClass(gameProc.get(), ABOVE_NORMAL_PRIORITY_CLASS))
+                                boostedGame = true;
+                        }
                     }
                 }
             }
@@ -653,7 +683,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                                             nullptr, ctx.put()));
             auto dx = d.as<IDXGIDevice1>();
             dx->SetMaximumFrameLatency(1);
-            dx->SetGPUThreadPriority(5);
+            dx->SetGPUThreadPriority(2);
 
             Ptr<::IInspectable> inspect;
             check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dx.get(), inspect.put()));
@@ -758,7 +788,9 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 return ps;
             };
 
-            Ptr<ID3D11PixelShader> psEasu, psRcas, psFastSharp, psAntiShimmer, psLuma, psCoarse, psFine, psWarp, psHud;
+            Ptr<ID3D11PixelShader> psEasu, psRcas, psFastSharp, psScale, psAntiShimmer, psLuma, psCoarse, psFine, psWarp,
+                psHud;
+            psScale = makePs("psScale");
             if (isFsr1)
             {
                 psEasu = makePs("psEasu");
@@ -816,7 +848,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
             int w = 0, h = 0, vpW = W, vpH = H, vpX = 0, vpY = 0;
             int w4 = 0, h4 = 0, w8 = 0, h8 = 0;
             int index = 0, high = 0, low = 0;
-            bool history = false, visible = false, haveSlot = false;
+            bool history = false, visible = false, haveSlot = false, lightFallback = false;
             auto last = milliseconds(), tick = last, adjust = last, fpsTick = last;
             double period = 0, targetMs = 1000.0 / max(15, tgtFps);
             int srcCountTick = 0, outCountTick = 0;
@@ -880,7 +912,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                     continue;
                 if (waitRes != WAIT_OBJECT_0)
                 {
-                    if (milliseconds() - last > 3500)
+                    if (milliseconds() - last > 8000)
                         throw hresult_error(E_FAIL, L"No new frames. Try SDR windowed mode.");
                     continue;
                 }
@@ -891,7 +923,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 auto frame = pool.TryGetNextFrame();
                 if (!frame)
                     continue;
-                if (auto newer = pool.TryGetNextFrame())
+                while (auto newer = pool.TryGetNextFrame())
                 {
                     frame.Close();
                     frame = std::move(newer);
@@ -1003,11 +1035,28 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                     visible = true;
                 }
 
+                // Automatic overload protection: if game hits a severe frame-time stall (>85 ms),
+                // drop to lightweight 1-pass bilinear scaling until cadence recovers (<55 ms).
+                if (!test)
+                {
+                    if (period > 85.0)
+                        lightFallback = true;
+                    else if (period < 55.0)
+                        lightFallback = false;
+                }
+                else
+                {
+                    lightFallback = false;
+                }
+
                 auto drawHud = [&]() {
                     if (!hudFlag || test || !psHud)
                         return;
                     wstringstream ss;
-                    const wchar_t *mName = isFsr1 ? L"FSR1" : isFlow ? (flowPausedGpu ? L"FLOW (PAUSED)" : L"FLOW") : L"FAST";
+                    const wchar_t *mName = lightFallback ? L"LIGHT"
+                                           : isFsr1      ? L"FSR1"
+                                           : isFlow      ? (flowPausedGpu ? L"FLOW (PAUSED)" : L"FLOW")
+                                                         : L"FAST";
                     ss << mName << L"   " << liveGameFps.load() << L"->" << liveOutFps.load() << L" FPS   "
                        << liveFrameMs.load() << L"ms";
                     if (gpu >= 0)
@@ -1016,7 +1065,21 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 };
 
                 auto presentInput = [&](ID3D11ShaderResourceView *inputSrv) {
-                    if (isFsr1)
+                    if (lightFallback)
+                    {
+                        auto target = rt.get();
+                        ctx->OMSetRenderTargets(1, &target, nullptr);
+                        float black[4] = {0, 0, 0, 1};
+                        ctx->ClearRenderTargetView(target, black);
+                        D3D11_VIEWPORT vp{float(vpX), float(vpY), float(vpW), float(vpH), 0.0f, 1.0f};
+                        ctx->RSSetViewports(1, &vp);
+                        setParams(w, h, vpW, vpH);
+                        ctx->PSSetShaderResources(0, 1, &inputSrv);
+                        ctx->PSSetShader(psScale.get(), nullptr, 0);
+                        ctx->Draw(3, 0);
+                        clearSrvs();
+                    }
+                    else if (isFsr1)
                     {
                         auto eRt = easuRtv.get();
                         D3D11_VIEWPORT vp1{0.0f, 0.0f, float(vpW), float(vpH), 0.0f, 1.0f};
@@ -1130,7 +1193,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 }
 
                 ID3D11ShaderResourceView *activeSrcSrv = srcSrv[index].get();
-                if (useAntiShimmer && history)
+                if (useAntiShimmer && history && !lightFallback)
                 {
                     auto stRt = stableRtv.get();
                     D3D11_VIEWPORT vpSt{0.0f, 0.0f, float(w), float(h), 0.0f, 1.0f};
@@ -1656,7 +1719,6 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             }
             return 0;
         }
-        sample();
         recorder.poll();
         // Auto-Watch: engage automatically once selected game stays focused for ~1.6s.
         if (autoWatch && !active && !test && !pathName.empty() && !armUntil)
@@ -1683,7 +1745,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
                 begin(g);
             }
         }
-        if (!IsIconic(w) && !inTray)
+        // Never waste GPU Direct2D repaints on the hidden panel while scaling is active.
+        if (!active && !IsIconic(w) && !inTray)
             InvalidateRect(w, nullptr, FALSE);
         return 0;
     case WM_HOTKEY: {
@@ -1830,7 +1893,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
 
     if (!test)
     {
-        scaleMode = ScaleMode::FSR1;
+        scaleMode = integrated ? ScaleMode::FastSharp : ScaleMode::FSR1;
+        antiShimmer = !integrated;
         gameLibrary.open();
         if (!gameLibrary.recent.empty() && argc <= 1)
         {
@@ -1847,6 +1911,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     PdhOpenQuery(nullptr, 0, &query);
     PdhAddEnglishCounter(query, LR"(\GPU Engine(*)\Utilization Percentage)", 0, &counter);
     sample();
+    telemetryThread = thread(telemetryLoop);
 
     WNDCLASS wc{};
     wc.hInstance = instance;
@@ -1909,6 +1974,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
         TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
+    telemetryStop = true;
+    if (telemetryThread.joinable())
+        telemetryThread.join();
     if (query)
         PdhCloseQuery(query);
     uninit_apartment();
