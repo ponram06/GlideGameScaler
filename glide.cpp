@@ -10,7 +10,7 @@
 #include <d3dcompiler.h>
 #include <dcomp.h>
 #include <dwmapi.h>
-#include <dxgi1_3.h>
+#include <dxgi1_4.h>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -47,6 +47,9 @@ HWND panel, source;
 ULONGLONG armUntil = 0;
 bool shortcut = false;
 bool test = false, soak = false;
+bool testGuard = false, ecoGuard = true;
+atomic<bool> switchedToDwm{};
+Ptr<IDXGIAdapter3> telemetryAdapter;
 atomic<int> resizeCount{};
 unsigned soakTicks = 0;
 bool testPixels = false, testHit = false;
@@ -74,6 +77,7 @@ vector<int> cpuHist, gpuHist;
 thread telemetryThread;
 atomic<bool> telemetryStop{};
 HICON gameIcon = nullptr;
+HICON appIcon = nullptr;
 bool inTray = false;
 int hoverId = 0;
 bool trackingMouse = false;
@@ -528,14 +532,14 @@ struct HudRenderer
 
     ~HudRenderer()
     {
-        if (dib)
-            DeleteObject(dib);
         if (memDc)
             DeleteDC(memDc);
+        if (dib)
+            DeleteObject(dib);
     }
 };
 
-void mirror(HWND game, HWND out, int W, int H, BoostGuard &boost)
+void mirror(HWND game, HWND out, int W, int H, BoostGuard &boost, StallLog &log)
 {
     struct Thumbnail
     {
@@ -550,6 +554,11 @@ void mirror(HWND game, HWND out, int W, int H, BoostGuard &boost)
     int oldW = 0, oldH = 0;
     while (!stopNow && IsWindow(game) && !IsIconic(game) && (test || GetForegroundWindow() == game))
     {
+        if (!test && log.critical)
+        {
+            errorText = L"Scaling paused due to critical memory pressure.";
+            break;
+        }
         MSG msg;
         while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
         {
@@ -580,7 +589,8 @@ void mirror(HWND game, HWND out, int W, int H, BoostGuard &boost)
         }
         boost.updateCursorClip(game, W, H, gameBoost);
         checkTestOutput(out);
-        MsgWaitForMultipleObjectsEx(0, nullptr, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        // DWM controls frame updates. Only poll for changes to focus, size and cursor state.
+        MsgWaitForMultipleObjectsEx(0, nullptr, 40, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
 }
 
@@ -646,6 +656,15 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 fit(f);
         }
 
+        auto useDwm = [&]() {
+            out = CreateWindowEx(
+                WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED, L"GlideOutput",
+                L"Glide output", WS_POPUP, m.left, m.top, W, H, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
+            if (!out || !SetLayeredWindowAttributes(out, 0, 255, LWA_ALPHA))
+                throw_last_error();
+            mirror(game, out, W, H, boost, stalls);
+        };
+
         if (mode == ScaleMode::Display)
         {
             RECT c = clientRectScreen(game);
@@ -685,22 +704,12 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                     TranslateMessage(&msg);
                     DispatchMessage(&msg);
                 }
-                frames++;
-                Sleep(16);
+                Sleep(40);
             }
             displaySession.restore();
         }
         else if (mode == ScaleMode::Windows)
-        {
-            out = CreateWindowEx(
-                WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED, L"GlideOutput",
-                L"Glide output", WS_POPUP, m.left, m.top, W, H, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
-            if (!out)
-                throw_last_error();
-            if (!SetLayeredWindowAttributes(out, 0, 255, LWA_ALPHA))
-                throw_last_error();
-            mirror(game, out, W, H, boost);
-        }
+            useDwm();
         else
         {
             if (!GraphicsCaptureSession::IsSupported())
@@ -989,6 +998,10 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                     errorText = L"Scaling paused to release memory. Press F8 after memory recovers.";
                     break;
                 }
+                if (testGuard && frames >= 12 && GetTickCount64() - stalls.openedTick >= 1700)
+                    stalls.requested = EcoPressure::Test;
+                if (eco && stalls.requested != EcoPressure::None)
+                    break;
                 boost.updateCursorClip(game, W, H, boostFlag);
 
                 HANDLE sig = signal->get();
@@ -1405,6 +1418,20 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
             rev.revoke();
             pool.Close();
         }
+        // Leave the D3D scope first so the swap chain, capture pool and device
+        // are gone before creating the thumbnail. Switch only once per F8 session.
+        if (mode == ScaleMode::Eco && stalls.requested != EcoPressure::None && !stopNow && !stalls.critical &&
+            IsWindow(game) && !IsIconic(game) && (test || GetForegroundWindow() == game))
+        {
+            DestroyWindow(out);
+            out = nullptr;
+            stalls.captureMs = max<ULONGLONG>(1, GetTickCount64() - stalls.openedTick);
+            switchedToDwm = true;
+            liveGameFps = liveOutFps = liveFrameMs = 0;
+            if (testGuard)
+                overlayHit = false;
+            useDwm();
+        }
     }
     catch (hresult_error const &e)
     {
@@ -1595,8 +1622,9 @@ void begin(HWND g)
     source = g;
     stopNow = false;
     active = true;
+    switchedToDwm = false;
     if (!test)
-        panelUi.discard(); // Release the panel's D2D surfaces before allocating the scaler.
+        panelUi.shutdown(); // Recreate the UI lazily on the first paint after scaling.
     frames = 0;
     mixed = 0;
     errorText.clear();
@@ -1605,12 +1633,13 @@ void begin(HWND g)
     {
         auto log = make_shared<StallLog>();
         auto dir = test ? fs::path{} : gameLibrary.file.parent_path();
-        if (soak)
+        if (soak || testGuard)
         {
-            dir = home / "runs" / "self-test";
+            dir = home / "runs" / (soak ? "self-test" : "guard-test");
             fs::create_directories(dir);
         }
-        log->open(g, dir, scaleMode, adaptive);
+        // An explicit benchmark must measure its selected backend from start to finish.
+        log->open(g, dir, scaleMode, adaptive, !test && ecoGuard && !recorder.process, telemetryAdapter.get());
         monitored.store(log);
         worker =
             thread(run, g, scaleMode, adaptive, sceneryBoost, antiShimmer, sharpLevel, targetFps, gameBoost, showHud);
@@ -1636,7 +1665,7 @@ void toggleTray(HWND w, bool hide)
     {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = trayMsg;
-        nid.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+        nid.hIcon = appIcon;
         wcscpy_s(nid.szTip, L"Glide Game Scaler (F8 to toggle)");
         if (Shell_NotifyIconW(NIM_ADD, &nid))
         {
@@ -1808,6 +1837,12 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         case HIT_SCENERY:
             sceneryBoost = !sceneryBoost;
             gameLibrary.save();
+            break;
+        case HIT_GUARD:
+            ecoGuard = !ecoGuard;
+            gameLibrary.save();
+            statusLine = ecoGuard ? L"Eco can switch to Windows scaling after sustained stalls or low memory."
+                                  : L"Eco will stay in capture mode. Critical memory protection stays on.";
             break;
         case HIT_SHIMMER:
             antiShimmer = !antiShimmer;
@@ -2019,6 +2054,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             manualPauseUntilSwitch = true;
             statusLine = errorText;
         }
+        else if (switchedToDwm)
+            statusLine = L"Eco switched to Windows scaling under pressure. F8 starts Eco again.";
         else if (scaleMode == ScaleMode::Windows)
             statusLine = L"Windows scaling stopped.";
         else if (scaleMode == ScaleMode::Display)
@@ -2059,7 +2096,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             bool fail =
                 test && (!testPixels || !testHit || !overlayHit || !layeredOk || panelSawOverlay ||
                          (scaleMode == ScaleMode::Windows ? widthNow < 1 : (needFrames && frames < 5)) ||
-                         (needFlow && mixed < 1) || (soak && (resizeCount < 8 || frames < 100)) || !errorText.empty());
+                         (needFlow && mixed < 1) || (testGuard && !switchedToDwm) ||
+                         (soak && (resizeCount < 8 || frames < 100)) || !errorText.empty());
             PostQuitMessage(fail ? 1 : 0);
         }
         return 0;
@@ -2098,7 +2136,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     wstring argStr = (argc > 1 && argv[1]) ? argv[1] : L"";
     soak = argStr == L"--test-soak";
-    if (argStr == L"--test-eco" || soak)
+    testGuard = argStr == L"--test-guard";
+    if (argStr == L"--test-eco" || soak || testGuard)
     {
         scaleMode = ScaleMode::Eco;
         test = true;
@@ -2138,6 +2177,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     Ptr<IDXGIAdapter1> ad;
     if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(f.put()))) && SUCCEEDED(f->EnumAdapters1(0, ad.put())))
     {
+        telemetryAdapter = ad.try_as<IDXGIAdapter3>();
         DXGI_ADAPTER_DESC1 info{};
         ad->GetDesc1(&info);
         gpuName = info.Description;
@@ -2172,6 +2212,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     wc.lpszClassName = L"GlideOutput";
     RegisterClass(&wc);
     wc.lpfnWndProc = proc;
+    appIcon = wc.hIcon = LoadIcon(instance, MAKEINTRESOURCE(101));
     wc.lpszClassName = L"GlidePanel";
     RegisterClass(&wc);
 
@@ -2220,7 +2261,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     if (test)
     {
         SetTimer(panel, 2, 40, nullptr);
-        SetTimer(panel, 3, soak ? 35000 : 2500, nullptr);
+        SetTimer(panel, 3, soak ? 35000 : testGuard ? 5500 : 2500, nullptr);
         SetTimer(panel, 7, soak ? 40000 : 10000, nullptr);
         if (soak)
             SetTimer(panel, 8, 1200, nullptr);

@@ -11,6 +11,14 @@ Glide is a native Windows 11 x64 scaler for smaller, windowed SDR games. It runs
 
 A lower internal resolution reduces rendering work. External scaling also consumes resources and cannot guarantee an FPS target. Software cannot reconstruct missing detail perfectly. Compare the same checkpoint at the same settings with scaling off before judging changes.
 
+## Eco Guard
+
+Eco Guard defaults to on for integrated GPUs. Click **Eco Guard** in Eco mode to save a different preference per game. Glide releases its panel, font and image resources when scaling starts.
+
+If Glide waits at least 65 ms for its output queue twice per sample interval while GPU load is at least 95% for three consecutive samples, it releases the capture pool and Direct3D resources and continues with a Windows thumbnail. The same switch occurs after three samples below 768 MiB available RAM or 1 GiB of commit headroom. Samples are about a second apart. The GPU reading may be up to 4.5 seconds old. This can reduce the scaler's resource use. A game that already saturates the GPU may still stutter.
+
+The switch may briefly expose the source window. Windows scaling has different presentation timing, can feel worse for shooting, and does not support adaptive resizing. If that happens, stop with **F8**, turn **Eco Guard** off and restart Eco. Glide only tries the switch once per activation. Starting scaling while the built-in recorder is running keeps the selected mode fixed for comparison.
+
 ## Modes
 
 | Mode | How it works |
@@ -44,7 +52,10 @@ This opt-in script backs up the original screeninfo.cfg alongside it as screenin
 Look in `%LOCALAPPDATA%/GlideGameScaler`. Frame diagnostics are available for FSR (0), Fast Sharp (1), Flow (2) and Eco (5). Display and Windows modes have no capture timestamps.
 
 - **last-session.txt** gives local timestamps, source process ID, frame counts, last status, and an error or exit code if observed. A game exiting after the scaler stops can leave the exit code unobserved. An active status left after an interruption does not establish what crashed.
-- **last-stalls.csv** holds the most recent 256 events from a session with gaps of 65 ms or more. A session with no such gaps leaves the prior file intact. Match SessionStart to Started before comparing. A background thread checkpoints new events about every five seconds at most, then Glide writes remaining events on stop. A hard crash can still lose the last few seconds. No images or input events are stored.
+- **last-stalls.csv** holds the most recent 256 events from a session with gaps of 65 ms or more. A session with no such gaps leaves the prior file intact. Match SessionStart to Started before comparing. Glide checkpoints changed diagnostics at most once every 15 seconds and again on stop. A crash can lose the latest entries.
+- **Fallback** records the handoff reason. **CapturePhaseMs** is the time from session start to handoff, or zero if no switch occurred. Frame counters freeze at handoff. Never divide those counts by total session duration to estimate FPS. Windows mode has no capture timestamps.
+- **EcoWorkingSetMiB** and **EcoGpuLocalMiB** show the last capture sample. Compare with **GlideWorkingSetMiB** and **GlideGpuLocalMiB** for the latest sample. GPU figures are Glide's DXGI segment usage on the primary adapter. Local and nonlocal segments are driver-defined. On integrated graphics these figures can overlap physical RAM. Do not add the counters. A negative value means unavailable.
+- When a benchmark finishes, Glide requests transparent Windows file compression on its own raw frame CSV if it is at least 128 KiB. Unsupported drives keep the original CSV. The normal scaling loop does not scan drives, purge shader caches or delete recordings.
 - **GameReadMBps** and **GameWorkingSetMB** are sampled process read throughput and resident memory. Reads can include cached I/O. **CommitHeadroomMB** measures available commit space for Glide. A negative value indicates an unavailable sample. Eco without automatic resizing refreshes GPU load roughly every three seconds. GpuSampleAgeMs records the age of that reading.
 - Capture modes stop and return to the original window after three consecutive samples with less than 320 MiB of available RAM or 512 MiB of commit headroom. This releases the scaler's resources and cannot guarantee protection from an out-of-memory crash.
 

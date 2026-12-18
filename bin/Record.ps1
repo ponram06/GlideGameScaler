@@ -59,3 +59,10 @@ if($target[0].HasExited){
 if($process.ExitCode -ne 0 -or !(Test-Path $raw)){throw "PresentMon failed. Exit $($process.ExitCode)"}
 & (Join-Path $PSScriptRoot 'Report.ps1') -Folder $folder -Game $Game -Run $Run -ExpectedSeconds $Seconds
 & (Join-Path $PSScriptRoot 'History.ps1')
+# Compact only the completed trace, outside the measured interval. The CSV
+# stays directly readable. Unsupported volumes keep the original file.
+try {
+ if((Get-Item -LiteralPath $raw).Length -ge 128KB){
+  & "$env:SystemRoot\System32\compact.exe" /C /Q /I $raw | Out-Null
+ }
+} catch { Write-Verbose "Trace compression unavailable." }

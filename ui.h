@@ -23,6 +23,7 @@ enum HitId
     HIT_BOOST = 23,
     HIT_AUTOWATCH = 24,
     HIT_HUD = 25,
+    HIT_GUARD = 26,
     HIT_TARGET_FPS = 30,
     HIT_ADAPTIVE = 31,
     HIT_START = 40,
@@ -58,6 +59,7 @@ inline const vector<HitBox> &layoutHits()
         }
 
         // Row 1: Visuals (3 pills)
+        v.push_back({HIT_GUARD, {26, 396, 262, 430}});
         v.push_back({HIT_SCENERY, {26, 396, 262, 430}});
         v.push_back({HIT_SHIMMER, {270, 396, 510, 430}});
         v.push_back({HIT_SHARP, {518, 396, 754, 430}});
@@ -87,6 +89,8 @@ inline const vector<HitBox> &layoutHits()
 
 inline bool effectSupported(int id)
 {
+    if (id == HIT_GUARD)
+        return scaleMode == ScaleMode::Eco;
     if (id != HIT_HUD && id != HIT_SHARP && id != HIT_SHIMMER && id != HIT_SCENERY)
         return true;
     if (id == HIT_SHIMMER && scaleMode == ScaleMode::Flow)
@@ -110,7 +114,7 @@ struct PanelUi
     Ptr<IWICImagingFactory> wic;
     Ptr<ID2D1HwndRenderTarget> rt;
     Ptr<ID2D1SolidColorBrush> brush;
-    Ptr<ID2D1Bitmap> iconBmp;
+    Ptr<ID2D1Bitmap> iconBmp, logo;
     Ptr<IDWriteTextFormat> fmtTitle, fmtSub, fmtLabel, fmtLabelCenter, fmtBig, fmtSmall, fmtSmallCenter, fmtSmallRight;
 
     void initFactories()
@@ -160,16 +164,22 @@ struct PanelUi
         check_hresult(d2d->CreateHwndRenderTarget(props, hprops, rt.put()));
         rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
         check_hresult(rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1), brush.put()));
+        iconBitmap(appIcon, logo);
         refreshIcon();
     }
 
     void refreshIcon()
     {
-        iconBmp = nullptr;
-        if (!rt || !wic || !gameIcon)
+        iconBitmap(gameIcon, iconBmp);
+    }
+
+    void iconBitmap(HICON icon, Ptr<ID2D1Bitmap> &bitmap)
+    {
+        bitmap = nullptr;
+        if (!rt || !wic || !icon)
             return;
         Ptr<IWICBitmap> wb;
-        if (FAILED(wic->CreateBitmapFromHICON(gameIcon, wb.put())))
+        if (FAILED(wic->CreateBitmapFromHICON(icon, wb.put())))
             return;
         Ptr<IWICFormatConverter> conv;
         if (FAILED(wic->CreateFormatConverter(conv.put())))
@@ -177,11 +187,12 @@ struct PanelUi
         if (FAILED(conv->Initialize(wb.get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
                                     WICBitmapPaletteTypeCustom)))
             return;
-        rt->CreateBitmapFromWicBitmap(conv.get(), nullptr, iconBmp.put());
+        rt->CreateBitmapFromWicBitmap(conv.get(), nullptr, bitmap.put());
     }
 
     void discard()
     {
+        logo = nullptr;
         iconBmp = nullptr;
         brush = nullptr;
         rt = nullptr;
@@ -287,10 +298,12 @@ struct PanelUi
             }
 
             // Header
-            text(26, 10, 120, 42, L"Glide", fmtTitle.get(), cInk);
-            text(132, 18, 350, 28,
+            if (logo)
+                rt->DrawBitmap(logo.get(), D2D1::RectF(26, 14, 62, 50));
+            text(70, 10, 100, 42, L"Glide", fmtTitle.get(), cInk);
+            text(170, 18, 320, 28,
                  recorder.process ? L"BENCHMARK ACTIVE"
-                 : integrated     ? L"INTEL / INTEGRATED GPU  •  LOCAL"
+                 : integrated     ? L"INTEGRATED GPU  •  LOCAL"
                                   : L"DISCRETE GPU  •  LOCAL",
                  fmtSmall.get(), cMint);
 
@@ -396,7 +409,8 @@ struct PanelUi
                 L"Experimental interpolation. Pauses under load. Can add input delay.",
                 L"Temporarily changes the display mode. No capture or overlay.",
                 L"Windows DWM live thumbnail compositor fallback if capture is blocked.",
-                L"Direct copy at source size. Windows scales the image. No effects, HUD or generated frames."};
+                ecoGuard ? L"Switch to Windows scaling if the output queue keeps stalling or RAM runs low."
+                         : L"Direct copy at source size. Windows scales the image. No effects or generated frames."};
             text(28, 364, 726, 22, modeDesc[selected], fmtSub.get(), cMuted);
 
             // Visuals & Optimization Controls (2 rows of 3 pills)
@@ -417,6 +431,8 @@ struct PanelUi
                 {HIT_AUTOWATCH, 270, 438, 240, wstring(L"Auto-Watch: ") + (autoWatch ? L"ON" : L"OFF"), autoWatch},
                 {HIT_HUD, 518, 438, 236, wstring(L"In-Game HUD: ") + (showHud ? L"ON" : L"OFF"), showHud},
             };
+            if (scaleMode == ScaleMode::Eco)
+                pills[0] = {HIT_GUARD, 26, 396, 236, ecoGuard ? L"Eco Guard  /  ON" : L"Eco Guard  /  OFF", ecoGuard};
             for (auto &pl : pills)
             {
                 if (!effectSupported(pl.id))

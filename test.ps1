@@ -4,12 +4,18 @@ Set-Location $PSScriptRoot
 foreach($script in 'bin/History.ps1','bin/Record.ps1','bin/Report.ps1','bin/Uncharted.ps1'){
  [void][scriptblock]::Create((Get-Content -LiteralPath $script -Raw))
 }
-foreach($mode in '--test-eco','--test-dwm','--test-fast','--test-fsr','--test-flow'){
+foreach($mode in '--test-eco','--test-guard','--test-dwm','--test-fast','--test-fsr','--test-flow'){
  $p=Start-Process .\bin\Glide.exe -ArgumentList $mode -PassThru
  if(!$p.WaitForExit(20000)){throw "Timeout for $mode"}
  if($p.ExitCode){throw "$mode failed. See bin/test.log."}
  Write-Output "$mode passed"
  Get-Content .\bin\test.log
+ if($mode -eq '--test-guard'){
+  $guard=Get-Content bin/runs/guard-test/last-session.txt -Raw|ConvertFrom-StringData
+  if($guard.GamePID -ne $p.Id -or $guard.Fallback -ne 'test' -or [int]$guard.CapturePhaseMs -lt 1700 -or
+     $guard.End -ne 'stopped' -or [int]$guard.SourceFrames -lt 12){throw 'Missing Eco to DWM transition'}
+  Write-Output "Glide working set $($guard.EcoWorkingSetMiB) to $($guard.GlideWorkingSetMiB) MiB, local GPU $($guard.EcoGpuLocalMiB) to $($guard.GlideGpuLocalMiB) MiB (-1 if unavailable)."
+ }
 }
 if($Soak){
  $p=Start-Process .\bin\Glide.exe -ArgumentList '--test-soak' -PassThru

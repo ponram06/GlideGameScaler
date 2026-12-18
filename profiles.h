@@ -49,6 +49,7 @@ struct Library
         sharpLevel = 1;
         targetFps = defaultTargetFps();
         gameBoost = true;
+        ecoGuard = integrated;
         showHud = !integrated;
         autoWatch = false;
     }
@@ -92,6 +93,7 @@ struct Library
             int tf = GetPrivateProfileInt(key().c_str(), L"TargetFps", defaultTargetFps(), file.c_str());
             targetFps = (tf == 30 || tf == 36 || tf == 40 || tf == 45 || tf == 60) ? tf : defaultTargetFps();
             gameBoost = GetPrivateProfileInt(key().c_str(), L"GameBoost", 1, file.c_str()) != 0;
+            ecoGuard = GetPrivateProfileInt(key().c_str(), L"EcoGuard", integrated, file.c_str()) != 0;
             showHud = GetPrivateProfileInt(key().c_str(), L"Hud", !integrated, file.c_str()) != 0;
             autoWatch = GetPrivateProfileInt(key().c_str(), L"AutoWatch", 0, file.c_str()) != 0;
         }
@@ -116,6 +118,7 @@ struct Library
         WritePrivateProfileString(key().c_str(), L"Sharpness", to_wstring(sharpLevel).c_str(), file.c_str());
         WritePrivateProfileString(key().c_str(), L"TargetFps", to_wstring(targetFps).c_str(), file.c_str());
         WritePrivateProfileString(key().c_str(), L"GameBoost", gameBoost ? L"1" : L"0", file.c_str());
+        WritePrivateProfileString(key().c_str(), L"EcoGuard", ecoGuard ? L"1" : L"0", file.c_str());
         WritePrivateProfileString(key().c_str(), L"Hud", showHud ? L"1" : L"0", file.c_str());
         WritePrivateProfileString(key().c_str(), L"AutoWatch", autoWatch ? L"1" : L"0", file.c_str());
     }

@@ -2,6 +2,7 @@
 #include <array>
 #include <memory>
 #include <psapi.h>
+#include "pressure.h"
 
 // The worker records timestamps only. The sampler handles process counters
 // and checkpoints. A second snapshot can never overwrite a newer final one.
@@ -25,14 +26,27 @@ struct StallLog
     DWORD pid = 0;
     atomic<int> readRate{-1}, workingSet{-1};
     atomic<bool> critical{};
+    EcoPressure pressure;
+    bool guard = false;
+    atomic<unsigned> longWaits{};
+    atomic<EcoPressure::Reason> requested{EcoPressure::None};
+    atomic<ULONGLONG> captureMs{};
+    atomic<int> glideResident{-1}, glideLocal{-1}, glideShared{-1};
+    atomic<int> captureResident{-1}, captureLocal{-1}, captureShared{-1};
+    Ptr<IDXGIAdapter3> adapter;
+    ULONGLONG openedTick = 0;
     bool slowGpuPoll = false, finished = false;
     ULONGLONG prevBytes = 0, prevTick = 0, lastWrite = 0;
     unsigned pressureSeconds = 0;
     SYSTEMTIME opened{};
 
-    void open(HWND game, const fs::path &dir, ScaleMode selected, bool resize)
+    void open(HWND game, const fs::path &dir, ScaleMode selected, bool resize, bool protect, IDXGIAdapter3 *gpuAdapter)
     {
         GetLocalTime(&opened);
+        openedTick = GetTickCount64();
+        guard = protect && selected == ScaleMode::Eco;
+        if (gpuAdapter)
+            adapter.copy_from(gpuAdapter);
         directory = dir;
         mode = selected;
         slowGpuPoll = mode == ScaleMode::Eco && !resize;
@@ -45,6 +59,24 @@ struct StallLog
     void samplePressure()
     {
         const auto now = GetTickCount64();
+        PROCESS_MEMORY_COUNTERS self{};
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &self, sizeof(self)))
+            glideResident = int(self.WorkingSetSize >> 20);
+        if (adapter)
+        {
+            auto usage = [&](DXGI_MEMORY_SEGMENT_GROUP group) {
+                DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                return SUCCEEDED(adapter->QueryVideoMemoryInfo(0, group, &info)) ? int(info.CurrentUsage >> 20) : -1;
+            };
+            glideLocal = usage(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
+            glideShared = usage(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+        }
+        if (mode == ScaleMode::Eco && frames > 0 && !captureMs.load())
+        {
+            captureResident = glideResident.load();
+            captureLocal = glideLocal.load();
+            captureShared = glideShared.load();
+        }
         if (process)
         {
             IO_COUNTERS io{};
@@ -64,10 +96,19 @@ struct StallLog
         pressureSeconds = danger ? pressureSeconds + 1 : 0;
         if (pressureSeconds >= 3)
             critical = true;
+        if (guard && requested == EcoPressure::None)
+        {
+            auto age = now - lastGpuSample.load();
+            auto reason = pressure.update(physical, commit, gpu.load(), age, longWaits.exchange(0));
+            if (reason != EcoPressure::None)
+                requested = reason;
+        }
     }
 
     void submitted(double capture, double now, int discarded)
     {
+        if (guard && queueWait >= 65)
+            ++longWaits;
         if (!start)
             start = now;
         const double incoming = lastCapture > 0 && capture > lastCapture ? capture - lastCapture : 0;
@@ -116,7 +157,7 @@ struct StallLog
         {
             lock_guard<mutex> serial(writer);
             const auto tick = GetTickCount64();
-            if (finished || (!reason && lastWrite && tick - lastWrite < 5000))
+            if (finished || (!reason && lastWrite && tick - lastWrite < 15000))
                 return;
             if (reason)
                 finished = true;
@@ -128,7 +169,7 @@ struct StallLog
                 if (total != written)
                     snapshot = ring;
             }
-            if (!reason && total == written && lastWrite)
+            if (!reason && total == written && lastWrite && !captureMs.load())
                 return;
             if (total != written)
             {
@@ -166,6 +207,12 @@ struct StallLog
             status << "\nGamePID=" << pid << "\nModeId=" << int(mode) << "\nEvents=" << total
                    << "\nSourceFrames=" << frames.load() << "\nStaleDropped=" << skipped.load()
                    << "\nAvailableMB=" << availableMB.load() << "\nCommitHeadroomMB=" << commitHeadroom.load()
+                   << "\nGlideWorkingSetMiB=" << glideResident.load()
+                   << "\nGlideGpuLocalMiB=" << glideLocal.load() << "\nGlideGpuNonLocalMiB=" << glideShared.load()
+                   << "\nEcoWorkingSetMiB=" << captureResident.load()
+                   << "\nEcoGpuLocalMiB=" << captureLocal.load() << "\nEcoGpuNonLocalMiB=" << captureShared.load()
+                   << "\nFallback=" << (captureMs.load() ? EcoPressure::name(requested.load()) : "none")
+                   << "\nCapturePhaseMs=" << captureMs.load()
                    << "\nEnd=" << (reason ? reason : "active");
             if (FAILED(failure))
                 status << "\nHRESULT=0x" << hex << DWORD(failure) << dec;
