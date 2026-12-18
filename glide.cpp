@@ -6,7 +6,7 @@
 #include <avrt.h>
 #include <chrono>
 #include <cmath>
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <dcomp.h>
 #include <dwmapi.h>
@@ -46,7 +46,9 @@ template <class T> using Ptr = winrt::com_ptr<T>;
 HWND panel, source;
 ULONGLONG armUntil = 0;
 bool shortcut = false;
-bool test = false;
+bool test = false, soak = false;
+atomic<int> resizeCount{};
+unsigned soakTicks = 0;
 bool testPixels = false, testHit = false;
 atomic<bool> overlayHit{}, layeredOk{};
 atomic<HWND> testOutput{};
@@ -61,6 +63,8 @@ atomic<int> gpu{-1}, frames{}, mixed{}, widthNow{}, heightNow{}, outWidthNow{}, 
 atomic<int> liveGameFps{}, liveOutFps{}, liveFrameMs{};
 atomic<bool> flowPausedGpu{}, stopNow{};
 atomic<int> cpu{-1}, ram{}, gb{}, freeGbTenths{}, displayHz{60}, availableMB{-1};
+atomic<int> commitHeadroom{-1};
+atomic<ULONGLONG> lastGpuSample{};
 int cpuCores = 0;
 bool active = false, integrated = false;
 
@@ -173,10 +177,12 @@ constexpr UINT trayMsg = WM_APP + 2;
 PDH_HQUERY query{};
 PDH_HCOUNTER counter{};
 
-void sample()
+void sample(bool updateGpu = true)
 {
     MEMORYSTATUSEX mem{sizeof(mem)};
-    GlobalMemoryStatusEx(&mem);
+    if (!GlobalMemoryStatusEx(&mem))
+        return;
+    commitHeadroom = int(mem.ullAvailPageFile >> 20);
     ram = int(mem.dwMemoryLoad);
     availableMB = int(mem.ullAvailPhys >> 20);
     gb = int(round(mem.ullTotalPhys / 1073741824.0));
@@ -192,6 +198,8 @@ void sample()
     prev.QuadPart = t;
     idlePrev.QuadPart = val(i);
 
+    if (!updateGpu)
+        return;
     int busiest = -1;
     if (counter && !PdhCollectQueryData(query))
     {
@@ -199,14 +207,17 @@ void sample()
         PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &n, &count, nullptr);
         if (n)
         {
-            vector<BYTE> buf(n);
+            static vector<BYTE> buf;
+            buf.resize(n);
             auto a = (PDH_FMT_COUNTERVALUE_ITEM_W *)buf.data();
             if (!PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &n, &count, a))
             {
-                map<wstring, double> engines;
+                map<wstring_view, double> engines;
                 for (DWORD j = 0; j < count; j++)
                 {
-                    wstring s = a[j].szName;
+                    if (!a[j].szName)
+                        continue;
+                    wstring_view s = a[j].szName;
                     auto pos = s.find(L"luid_");
                     if (pos != s.npos && s.find(L"engtype_3D") != s.npos && a[j].FmtValue.CStatus <= 1)
                         engines[s.substr(pos)] += a[j].FmtValue.doubleValue;
@@ -218,6 +229,7 @@ void sample()
     }
 
     gpu = busiest;
+    lastGpuSample = GetTickCount64();
     {
         lock_guard<mutex> lk(histMutex);
         if (cpu >= 0)
@@ -237,9 +249,23 @@ void sample()
 
 void telemetryLoop()
 {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     while (!telemetryStop)
     {
-        sample();
+        auto session = monitored.load();
+        try
+        {
+            sample(!session || !session->slowGpuPoll || GetTickCount64() - lastGpuSample.load() >= 2900);
+            if (session)
+            {
+                session->samplePressure();
+                session->checkpoint();
+            }
+        }
+        catch (...)
+        {
+            gpu = -1;
+        }
         for (int s = 0; s < 10 && !telemetryStop; ++s)
             Sleep(100);
     }
@@ -561,17 +587,20 @@ void mirror(HWND game, HWND out, int W, int H, BoostGuard &boost)
 void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, int sharpLvl, int tgtFps, bool boostFlag,
          bool hudFlag)
 {
-    init_apartment(apartment_type::multi_threaded);
+    bool apartment = false;
+    HRESULT failure = S_OK;
     HWND out = nullptr;
     RECT original{}, expected{};
     GetWindowRect(game, &original);
     bool changed = false;
-    StallLog stalls;
+    auto log = monitored.load();
+    StallLog &stalls = *log;
     BoostGuard boost;
-    boost.enter(game, boostFlag);
-
     try
     {
+        init_apartment(apartment_type::multi_threaded);
+        apartment = true;
+        boost.enter(game, boostFlag);
         MONITORINFO mi{sizeof(mi)};
         GetMonitorInfo(MonitorFromWindow(game, MONITOR_DEFAULTTONEAREST), &mi);
         RECT m = mi.rcMonitor;
@@ -689,8 +718,9 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
             check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
                                             D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION, d.put(),
                                             nullptr, ctx.put()));
+            auto clearContext = ctx.try_as<ID3D11DeviceContext1>();
             auto dx = d.as<IDXGIDevice1>();
-            dx->SetMaximumFrameLatency(1);
+            // Frame latency is set on the waitable swap chain below.
             if (!integrated && boostFlag)
                 dx->SetGPUThreadPriority(1);
 
@@ -711,13 +741,31 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                     L"Windows.Graphics.Capture.GraphicsCaptureSession", L"IsBorderRequired"))
             {
                 if (auto s3 = session.try_as<IGraphicsCaptureSession3>())
-                    s3.IsBorderRequired(false);
+                {
+                    try
+                    {
+                        s3.IsBorderRequired(false);
+                    }
+                    catch (const hresult_error &)
+                    {
+                    } // Keep the system capture border if required.
+                }
             }
             if (winrt::Windows::Foundation::Metadata::ApiInformation::IsPropertyPresent(
                     L"Windows.Graphics.Capture.GraphicsCaptureSession", L"MinUpdateInterval"))
             {
                 if (auto s5 = session.try_as<IGraphicsCaptureSession5>())
-                    s5.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{10000});
+                {
+                    // Leave room for uneven game delivery on high-refresh panels. This is a
+                    // capture interval, not an instruction to generate or repeat frames.
+                    try
+                    {
+                        s5.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{10000});
+                    }
+                    catch (const hresult_error &)
+                    {
+                    } // Some drivers only support the OS default.
+                }
             }
 
             Ptr<IDXGIAdapter> adapter;
@@ -924,6 +972,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 ctx->PSSetShaderResources(0, 3, nulls);
             };
 
+            int cropX = 0, cropY = 0, cachedW = 0, cachedH = 0;
             session.StartCapture();
             while (!stopNow && IsWindow(game) && !IsIconic(game))
             {
@@ -935,10 +984,17 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 }
                 if (!test && GetForegroundWindow() != game)
                     break;
+                if (!test && stalls.critical)
+                {
+                    errorText = L"Scaling paused to release memory. Press F8 after memory recovers.";
+                    break;
+                }
                 boost.updateCursorClip(game, W, H, boostFlag);
 
                 HANDLE sig = signal->get();
                 DWORD waitRes = MsgWaitForMultipleObjectsEx(1, &sig, 32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                if (waitRes == WAIT_FAILED)
+                    throw_last_error();
                 if (waitRes == WAIT_OBJECT_0 + 1)
                     continue;
                 if (waitRes != WAIT_OBJECT_0)
@@ -970,7 +1026,10 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 {
                     frame.Close();
                     size = s;
+                    cachedW = cachedH = 0;
                     pool.Recreate(wd, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size);
+                    if (soak)
+                        ++resizeCount;
                     history = false;
                     continue;
                 }
@@ -1009,14 +1068,36 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                     }
                 }
 
-                RECT bounds{};
-                if (FAILED(DwmGetWindowAttribute(game, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof bounds)))
-                    GetWindowRect(game, &bounds);
-                auto c = clientRectScreen(game);
-                int x = max(0L, c.left - bounds.left), y = max(0L, c.top - bounds.top);
-                int cw = min<int>(c.right - c.left, s.Width - x), ch = min<int>(c.bottom - c.top, s.Height - y);
-                if (cw <= 0 || ch <= 0)
+                // Window movement alone does not change the crop relative to the captured surface.
+                RECT client{};
+                if (!GetClientRect(game, &client) || client.right <= 0 || client.bottom <= 0)
+                {
+                    frame.Close();
                     continue;
+                }
+                if (client.right != cachedW || client.bottom != cachedH)
+                {
+                    RECT bounds{};
+                    if (FAILED(DwmGetWindowAttribute(game, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof bounds)) &&
+                        !GetWindowRect(game, &bounds))
+                    {
+                        frame.Close();
+                        break;
+                    }
+                    auto c = clientRectScreen(game);
+                    cropX = max(0L, c.left - bounds.left);
+                    cropY = max(0L, c.top - bounds.top);
+                    cachedW = client.right;
+                    cachedH = client.bottom;
+                }
+                const int x = cropX, y = cropY;
+                int cw = min(cachedW, s.Width - x), ch = min(cachedH, s.Height - y);
+                if (cw <= 0 || ch <= 0)
+                {
+                    cachedW = cachedH = 0;
+                    frame.Close();
+                    continue;
+                }
 
                 if (cw != w || ch != h)
                 {
@@ -1081,7 +1162,21 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                     if (dims.cx != w || dims.cy != h)
                     {
                         constexpr float black[4] = {0, 0, 0, 1};
-                        ctx->ClearRenderTargetView(rt.get(), black);
+                        // Only touch pixels outside the copy. FLIP_DISCARD requires repainting bars every frame.
+                        const LONG left = (dims.cx - w) / 2, top = (dims.cy - h) / 2;
+                        const D3D11_RECT bands[] = {{0, 0, dims.cx, top},
+                                                    {0, top + h, dims.cx, dims.cy},
+                                                    {0, top, left, top + h},
+                                                    {left + w, top, dims.cx, top + h}};
+                        D3D11_RECT valid[4];
+                        UINT n = 0;
+                        for (auto band : bands)
+                            if (band.left < band.right && band.top < band.bottom)
+                                valid[n++] = band;
+                        if (clearContext && n)
+                            clearContext->ClearView(rt.get(), black, valid, n);
+                        else
+                            ctx->ClearRenderTargetView(rt.get(), black);
                     }
                     ctx->CopySubresourceRegion(back.get(), 0, (dims.cx - w) / 2, (dims.cy - h) / 2, 0, src.get(), 0,
                                                &box);
@@ -1313,10 +1408,12 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
     }
     catch (hresult_error const &e)
     {
+        failure = e.code();
         errorText = e.message().c_str();
     }
     catch (...)
     {
+        failure = E_FAIL;
         errorText = L"Scaling failed.";
     }
 
@@ -1328,17 +1425,10 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
     if (changed && GetWindowRect(game, &r) && EqualRect(&r, &expected))
         SetWindowPos(game, nullptr, original.left, original.top, original.right - original.left,
                      original.bottom - original.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-    if (!test && stalls.count)
-    {
-        try
-        {
-            stalls.save(gameLibrary.file.parent_path(), mode);
-        }
-        catch (...)
-        {
-        }
-    }
-    uninit_apartment();
+    monitored.store(nullptr);
+    stalls.checkpoint(FAILED(failure) ? "scaler error" : stalls.critical ? "memory guard" : "stopped", failure);
+    if (apartment)
+        uninit_apartment();
     PostMessage(panel, doneMsg, 0, 0);
 }
 
@@ -1511,7 +1601,29 @@ void begin(HWND g)
     mixed = 0;
     errorText.clear();
     skipped = 0;
-    worker = thread(run, g, scaleMode, adaptive, sceneryBoost, antiShimmer, sharpLevel, targetFps, gameBoost, showHud);
+    try
+    {
+        auto log = make_shared<StallLog>();
+        auto dir = test ? fs::path{} : gameLibrary.file.parent_path();
+        if (soak)
+        {
+            dir = home / "runs" / "self-test";
+            fs::create_directories(dir);
+        }
+        log->open(g, dir, scaleMode, adaptive);
+        monitored.store(log);
+        worker =
+            thread(run, g, scaleMode, adaptive, sceneryBoost, antiShimmer, sharpLevel, targetFps, gameBoost, showHud);
+    }
+    catch (...)
+    {
+        monitored.store(nullptr);
+        active = false;
+        manualPauseUntilSwitch = true;
+        statusLine = L"Could not allocate the scaler. Close unused apps and retry.";
+        if (test)
+            DestroyWindow(panel);
+    }
 }
 
 void toggleTray(HWND w, bool hide)
@@ -1793,6 +1905,29 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             begin(w);
             return 0;
         }
+        if (soak && a == 8)
+        {
+            // Exercise real surface recreation, then leave a quiet interval to check gap logging.
+            if (++soakTicks % 4 == 0)
+            {
+                KillTimer(w, 2);
+                SetTimer(w, 9, 280, nullptr);
+            }
+            else
+            {
+                RECT rect{0, 0, PANEL_W + ((soakTicks % 4 == 2) ? 140 : 0), PANEL_H};
+                AdjustWindowRect(&rect, GetWindowLong(w, GWL_STYLE), FALSE);
+                SetWindowPos(w, nullptr, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
+                             SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+            }
+            return 0;
+        }
+        if (soak && a == 9)
+        {
+            KillTimer(w, 9);
+            SetTimer(w, 2, 40, nullptr);
+            return 0;
+        }
         if (test && a == 2)
         {
             statusLine = (GetTickCount64() % 100 < 50) ? L"Capture test" : L"Frame test";
@@ -1880,7 +2015,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         worker.join();
         active = false;
         if (!errorText.empty())
+        {
+            manualPauseUntilSwitch = true;
             statusLine = errorText;
+        }
         else if (scaleMode == ScaleMode::Windows)
             statusLine = L"Windows scaling stopped.";
         else if (scaleMode == ScaleMode::Display)
@@ -1895,6 +2033,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             wofstream log(home / L"test.log");
             log << L"Visible marker " << testPixels << L", underlying window hit " << testHit << L", panel saw overlay "
                 << panelSawOverlay << L", output-thread hit " << overlayHit << L", layered " << layeredOk << endl;
+            if (soak)
+                log << L"Capture pool resizes " << resizeCount.load() << endl;
             log << statusLine << L"  " << widthNow << L"x" << heightNow << L" GPU " << gpu << endl;
             DestroyWindow(w);
         }
@@ -1916,9 +2056,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         {
             bool needFrames = (scaleMode != ScaleMode::Windows && scaleMode != ScaleMode::Display);
             bool needFlow = (scaleMode == ScaleMode::Flow);
-            bool fail = test && (!testPixels || !testHit || !overlayHit || !layeredOk || panelSawOverlay ||
-                                 (scaleMode == ScaleMode::Windows ? widthNow < 1 : (needFrames && frames < 5)) ||
-                                 (needFlow && mixed < 1) || !errorText.empty());
+            bool fail =
+                test && (!testPixels || !testHit || !overlayHit || !layeredOk || panelSawOverlay ||
+                         (scaleMode == ScaleMode::Windows ? widthNow < 1 : (needFrames && frames < 5)) ||
+                         (needFlow && mixed < 1) || (soak && (resizeCount < 8 || frames < 100)) || !errorText.empty());
             PostQuitMessage(fail ? 1 : 0);
         }
         return 0;
@@ -1956,7 +2097,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     wstring argStr = (argc > 1 && argv[1]) ? argv[1] : L"";
-    if (argStr == L"--test-eco")
+    soak = argStr == L"--test-soak";
+    if (argStr == L"--test-eco" || soak)
     {
         scaleMode = ScaleMode::Eco;
         test = true;
@@ -2018,10 +2160,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
         }
     }
 
-    PdhOpenQuery(nullptr, 0, &query);
-    PdhAddEnglishCounter(query, LR"(\GPU Engine(*)\Utilization Percentage)", 0, &counter);
+    if (PdhOpenQuery(nullptr, 0, &query) == ERROR_SUCCESS)
+        PdhAddEnglishCounter(query, LR"(\GPU Engine(*)\Utilization Percentage)", 0, &counter);
     sample();
-    telemetryThread = thread(telemetryLoop);
 
     WNDCLASS wc{};
     wc.hInstance = instance;
@@ -2046,6 +2187,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
             LocalFree(argv);
         return 2;
     }
+    try
+    {
+        telemetryThread = thread(telemetryLoop);
+    }
+    catch (...)
+    {
+        DestroyWindow(panel);
+        if (query)
+            PdhCloseQuery(query);
+        if (argv)
+            LocalFree(argv);
+        uninit_apartment();
+        return 2;
+    }
     if (test)
     {
         SetWindowPos(panel, HWND_TOPMOST, 150, 40, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
@@ -2065,8 +2220,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     if (test)
     {
         SetTimer(panel, 2, 40, nullptr);
-        SetTimer(panel, 3, 2500, nullptr);
-        SetTimer(panel, 7, 10000, nullptr);
+        SetTimer(panel, 3, soak ? 35000 : 2500, nullptr);
+        SetTimer(panel, 7, soak ? 40000 : 10000, nullptr);
+        if (soak)
+            SetTimer(panel, 8, 1200, nullptr);
         SetTimer(panel, 4, 400, nullptr);
         SetTimer(panel, 6, 250, nullptr);
     }

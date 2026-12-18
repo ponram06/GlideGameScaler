@@ -28,9 +28,25 @@ A lower internal resolution reduces rendering work. External scaling also consum
 
 **HUD** shows capture and submission rates for shader modes. Neither rate proves how many unique frames reached the monitor. Anti-Shimmer uses a clamped prior frame. Scenery Boost adjusts color and contrast. Effects may be bypassed when overloaded.
 
+## Optional Uncharted 4 graphics preset
+
+With the game closed, use the following commands from the Glide folder. Replace the example path with the directory containing u4.exe. The first command applies a custom profile with lower texture, shadow, reflection and ambient occlusion settings. The second command undoes it. These are alternatives.
+
+~~~powershell
+.\bin\Uncharted.ps1 -GameFolder 'D:\Games\Uncharted' -Action Apply
+.\bin\Uncharted.ps1 -GameFolder 'D:\Games\Uncharted' -Action Restore
+~~~
+
+This opt-in script backs up the original screeninfo.cfg alongside it as screeninfo.cfg.glide-original. Restore changes only the graphics preset and five quality fields, preserving later changes to brightness, resolution, render scale and other preferences. It refuses missing or duplicate entries and does not edit save files. The integer settings are version-dependent. Confirm the values in the Graphics menu after launch. Lower quality can make textures softer. No driver, power-plan or registry changes are needed for this profile.
+
 ## Diagnose a freeze
 
-The last capture session with a gap of at least 100 ms saves up to 256 events in `%LOCALAPPDATA%/GlideGameScaler/last-stalls.csv` after scaling stops. The log contains timing and resource counters only. It stays unchanged after a session without long gaps. Mode IDs are 0 for FSR, 1 for Fast Sharp, 2 for Flow and 5 for Eco.
+Look in `%LOCALAPPDATA%/GlideGameScaler`. Frame diagnostics are available for FSR (0), Fast Sharp (1), Flow (2) and Eco (5). Display and Windows modes have no capture timestamps.
+
+- **last-session.txt** gives local timestamps, source process ID, frame counts, last status, and an error or exit code if observed. A game exiting after the scaler stops can leave the exit code unobserved. An active status left after an interruption does not establish what crashed.
+- **last-stalls.csv** holds the most recent 256 events from a session with gaps of 65 ms or more. A session with no such gaps leaves the prior file intact. Match SessionStart to Started before comparing. A background thread checkpoints new events about every five seconds at most, then Glide writes remaining events on stop. A hard crash can still lose the last few seconds. No images or input events are stored.
+- **GameReadMBps** and **GameWorkingSetMB** are sampled process read throughput and resident memory. Reads can include cached I/O. **CommitHeadroomMB** measures available commit space for Glide. A negative value indicates an unavailable sample. Eco without automatic resizing refreshes GPU load roughly every three seconds. GpuSampleAgeMs records the age of that reading.
+- Capture modes stop and return to the original window after three consecutive samples with less than 320 MiB of available RAM or 512 MiB of commit headroom. This releases the scaler's resources and cannot guarantee protection from an out-of-memory crash.
 
 - **CaptureGapMs** measures the separation between Windows capture timestamps. Missed frames and discarded stale captures can widen this gap.
 - **SubmitGapMs** measures time between submissions of source frames. **QueueWaitMs** and **PresentCallMs** help identify delays waiting for or submitting output.
@@ -49,7 +65,7 @@ The report separates game presents from displayed output, lists the worst gaps a
 
 ## Build and test
 
-Use Visual Studio 2022 Build Tools with x64 MSVC and PowerShell. Run `./build.ps1` to fetch pinned Windows SDK NuGet packages and PresentMon 2.6.1 on first build. Run `./test.ps1` on an unlocked desktop for visible output, click-through and shader smoke tests. Display switching is excluded. Run `./package.ps1` for a portable archive.
+Use Visual Studio 2022 Build Tools with x64 MSVC and PowerShell. Run `./build.ps1` to fetch pinned Windows SDK NuGet packages and PresentMon 2.6.1 on first build. Run `./test.ps1` on an unlocked desktop for visible output, click-through and shader smoke tests. Display switching is excluded. Use `./test.ps1 -Soak` to exercise repeated capture-pool resizing and deliberate pauses in the test panel. Its diagnostics stay separate under bin/runs/self-test. This tests the scaler and does not measure game performance. Run `./package.ps1` for a portable archive.
 
 ## Design references
 

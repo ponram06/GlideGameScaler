@@ -1,31 +1,98 @@
 #pragma once
 #include <array>
+#include <memory>
+#include <psapi.h>
 
-// The capture timestamps belong to Windows Graphics Capture. Neither they nor
-// the return from Present describe photons on screen or a physical mouse event.
+// The worker records timestamps only. The sampler handles process counters
+// and checkpoints. A second snapshot can never overwrite a newer final one.
 struct StallLog
 {
     struct Gap
     {
+        SYSTEMTIME time;
         double elapsed, capture, worker, queue, present;
         int gpuPercent, cpuPercent, freeMB, dropped;
+        int commitMB, readMBps, workingMB, gpuAgeMs;
     };
     std::array<Gap, 256> ring{};
-    unsigned count = 0;
+    mutex events, writer;
+    unsigned count = 0, written = 0;
     double start = 0, lastCapture = 0, lastSubmit = 0, queueWait = 0, presentTime = 0;
     int lastSkipped = 0;
+    fs::path directory;
+    ScaleMode mode{};
+    winrt::handle process;
+    DWORD pid = 0;
+    atomic<int> readRate{-1}, workingSet{-1};
+    atomic<bool> critical{};
+    bool slowGpuPoll = false, finished = false;
+    ULONGLONG prevBytes = 0, prevTick = 0, lastWrite = 0;
+    unsigned pressureSeconds = 0;
+    SYSTEMTIME opened{};
+
+    void open(HWND game, const fs::path &dir, ScaleMode selected, bool resize)
+    {
+        GetLocalTime(&opened);
+        directory = dir;
+        mode = selected;
+        slowGpuPoll = mode == ScaleMode::Eco && !resize;
+        GetWindowThreadProcessId(game, &pid);
+        if (pid)
+            process.attach(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+    }
+
+    // Only called by the telemetry thread. Brief dips do not stop scaling.
+    void samplePressure()
+    {
+        const auto now = GetTickCount64();
+        if (process)
+        {
+            IO_COUNTERS io{};
+            if (GetProcessIoCounters(process.get(), &io))
+            {
+                if (prevTick && now > prevTick && io.ReadTransferCount >= prevBytes)
+                    readRate = int((io.ReadTransferCount - prevBytes) * 1000.0 / ((now - prevTick) * 1048576.0));
+                prevTick = now;
+                prevBytes = io.ReadTransferCount;
+            }
+            PROCESS_MEMORY_COUNTERS mem{};
+            if (K32GetProcessMemoryInfo(process.get(), &mem, sizeof(mem)))
+                workingSet = int(mem.WorkingSetSize >> 20);
+        }
+        const int physical = availableMB.load(), commit = commitHeadroom.load();
+        const bool danger = (physical >= 0 && physical < 320) || (commit >= 0 && commit < 512);
+        pressureSeconds = danger ? pressureSeconds + 1 : 0;
+        if (pressureSeconds >= 3)
+            critical = true;
+    }
 
     void submitted(double capture, double now, int discarded)
     {
         if (!start)
             start = now;
-        double incoming = lastCapture > 0 && capture > lastCapture ? capture - lastCapture : 0;
-        double gap = lastSubmit > 0 ? now - lastSubmit : 0;
-        if (gap >= 100 || incoming >= 100 || queueWait >= 100 || presentTime >= 100)
+        const double incoming = lastCapture > 0 && capture > lastCapture ? capture - lastCapture : 0;
+        const double gap = lastSubmit > 0 ? now - lastSubmit : 0;
+        if (gap >= 65 || incoming >= 65 || queueWait >= 65 || presentTime >= 65)
         {
-            ring[count++ % ring.size()] = {now - start, incoming,           gap,
-                                           queueWait,   presentTime,        gpu.load(),
-                                           cpu.load(),  availableMB.load(), discarded - lastSkipped};
+            SYSTEMTIME time{};
+            GetLocalTime(&time);
+            const auto sampled = lastGpuSample.load();
+            int age = sampled ? int(GetTickCount64() - sampled) : -1;
+            lock_guard<mutex> lock(events);
+            ring[count++ % ring.size()] = {time,
+                                           now - start,
+                                           incoming,
+                                           gap,
+                                           queueWait,
+                                           presentTime,
+                                           gpu.load(),
+                                           cpu.load(),
+                                           availableMB.load(),
+                                           discarded - lastSkipped,
+                                           commitHeadroom.load(),
+                                           readRate.load(),
+                                           workingSet.load(),
+                                           age};
         }
         lastSubmit = now;
         lastCapture = capture;
@@ -33,20 +100,90 @@ struct StallLog
         queueWait = presentTime = 0;
     }
 
-    void save(const fs::path &directory, ScaleMode mode) const
+    static void stamp(ostream &out, const SYSTEMTIME &t)
     {
-        if (!count || directory.empty())
+        char date[48];
+        sprintf_s(date, "%04d-%02d-%02d %02d:%02d:%02d.%03d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
+                  t.wMilliseconds);
+        out << date;
+    }
+
+    void checkpoint(const char *reason = nullptr, HRESULT failure = S_OK) noexcept
+    {
+        if (directory.empty())
             return;
-        ofstream log(directory / L"last-stalls.csv", ios::trunc);
-        log << "ModeId,ElapsedMs,CaptureGapMs,SubmitGapMs,QueueWaitMs,PresentCallMs,Gpu3DPercent,CpuPercent,"
-               "AvailableMB,StaleDiscarded\n";
-        log << fixed << setprecision(2);
-        for (unsigned i = count > ring.size() ? count - unsigned(ring.size()) : 0; i < count; ++i)
+        try
         {
-            const auto &s = ring[i % ring.size()];
-            log << int(mode) << ',' << s.elapsed << ',' << s.capture << ',' << s.worker << ',' << s.queue << ','
-                << s.present << ',' << s.gpuPercent << ',' << s.cpuPercent << ',' << s.freeMB << ',' << s.dropped
-                << '\n';
+            lock_guard<mutex> serial(writer);
+            const auto tick = GetTickCount64();
+            if (finished || (!reason && lastWrite && tick - lastWrite < 5000))
+                return;
+            if (reason)
+                finished = true;
+            unsigned total;
+            decltype(ring) snapshot;
+            {
+                lock_guard<mutex> lock(events);
+                total = count;
+                if (total != written)
+                    snapshot = ring;
+            }
+            if (!reason && total == written && lastWrite)
+                return;
+            if (total != written)
+            {
+                const auto tmp = directory / L"last-stalls.tmp";
+                ofstream log(tmp, ios::trunc);
+                log << "ModeId,ElapsedMs,CaptureGapMs,SubmitGapMs,QueueWaitMs,PresentCallMs,Gpu3DPercent,CpuPercent,"
+                       "AvailableMB,StaleDiscarded,CommitHeadroomMB,GameReadMBps,GameWorkingSetMB,GpuSampleAgeMs,"
+                       "LocalTime,SessionStart\n";
+                log << fixed << setprecision(2);
+                for (unsigned i = total > snapshot.size() ? total - unsigned(snapshot.size()) : 0; i < total; ++i)
+                {
+                    const auto &s = snapshot[i % snapshot.size()];
+                    log << int(mode) << ',' << s.elapsed << ',' << s.capture << ',' << s.worker << ',' << s.queue << ','
+                        << s.present << ',' << s.gpuPercent << ',' << s.cpuPercent << ',' << s.freeMB << ','
+                        << s.dropped << ',' << s.commitMB << ',' << s.readMBps << ',' << s.workingMB << ','
+                        << s.gpuAgeMs << ',';
+                    stamp(log, s.time);
+                    log << ',';
+                    stamp(log, opened);
+                    log << '\n';
+                }
+                log.close();
+                if (log &&
+                    MoveFileExW(tmp.c_str(), (directory / L"last-stalls.csv").c_str(), MOVEFILE_REPLACE_EXISTING))
+                    written = total;
+            }
+            SYSTEMTIME now{};
+            GetLocalTime(&now);
+            const auto tmp = directory / L"last-session.tmp";
+            ofstream status(tmp, ios::trunc);
+            status << "Started=";
+            stamp(status, opened);
+            status << "\nUpdated=";
+            stamp(status, now);
+            status << "\nGamePID=" << pid << "\nModeId=" << int(mode) << "\nEvents=" << total
+                   << "\nSourceFrames=" << frames.load() << "\nStaleDropped=" << skipped.load()
+                   << "\nAvailableMB=" << availableMB.load() << "\nCommitHeadroomMB=" << commitHeadroom.load()
+                   << "\nEnd=" << (reason ? reason : "active");
+            if (FAILED(failure))
+                status << "\nHRESULT=0x" << hex << DWORD(failure) << dec;
+            DWORD code = 0;
+            if (process && WaitForSingleObject(process.get(), 0) == WAIT_OBJECT_0 &&
+                GetExitCodeProcess(process.get(), &code))
+                status << "\nGameExitCode=0x" << hex << code;
+            else
+                status << "\nGameExitCode=unobserved";
+            status << '\n';
+            status.close();
+            if (status)
+                MoveFileExW(tmp.c_str(), (directory / L"last-session.txt").c_str(), MOVEFILE_REPLACE_EXISTING);
+            lastWrite = tick;
         }
+        catch (...)
+        {
+        } // An unwritable diagnostics folder must not end gameplay.
     }
 };
+atomic<shared_ptr<StallLog>> monitored;

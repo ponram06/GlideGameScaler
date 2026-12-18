@@ -1,6 +1,7 @@
+param([switch]$Soak)
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
-foreach($script in 'bin/History.ps1','bin/Record.ps1','bin/Report.ps1'){
+foreach($script in 'bin/History.ps1','bin/Record.ps1','bin/Report.ps1','bin/Uncharted.ps1'){
  [void][scriptblock]::Create((Get-Content -LiteralPath $script -Raw))
 }
 foreach($mode in '--test-eco','--test-dwm','--test-fast','--test-fsr','--test-flow'){
@@ -9,4 +10,22 @@ foreach($mode in '--test-eco','--test-dwm','--test-fast','--test-fsr','--test-fl
  if($p.ExitCode){throw "$mode failed. See bin/test.log."}
  Write-Output "$mode passed"
  Get-Content .\bin\test.log
+}
+if($Soak){
+ $p=Start-Process .\bin\Glide.exe -ArgumentList '--test-soak' -PassThru
+ $peak=0
+ $clock=[Diagnostics.Stopwatch]::StartNew()
+ while(!$p.WaitForExit(1000)){
+  if($clock.Elapsed.TotalSeconds -gt 50){throw 'Eco soak test timed out'}
+  $p.Refresh()
+  $peak=[math]::Max([long]$peak,[long]$p.WorkingSet64)
+ }
+ Get-Content .\bin\test.log
+ if($p.ExitCode){throw "Eco soak failed ($($p.ExitCode))"}
+ $dir='bin/runs/self-test'
+ $session=Get-Content "$dir/last-session.txt" -Raw |ConvertFrom-StringData
+ if($session.GamePID -ne $p.Id -or $session.End -ne 'stopped'){throw 'Missing final diagnostic checkpoint'}
+ $events=@(Import-Csv "$dir/last-stalls.csv" | Where-Object SessionStart -eq $session.Started)
+ if(!$events.Count -or $events.Count -ne [int]$session.Events){throw 'Missing capture gaps from deliberate test pauses'}
+ Write-Output "Eco soak passed. $($events.Count) gaps including deliberate pauses. Peak sampled working set $([math]::Round($peak/1MB,1)) MiB."
 }
