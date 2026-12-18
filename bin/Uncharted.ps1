@@ -2,7 +2,7 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
  [Parameter(Mandatory)][string]$GameFolder,
- [ValidateSet('Apply','Restore')][string]$Action='Apply'
+ [ValidateSet('Apply','Restore','Clarity','Smooth','RestoreVisuals')][string]$Action='Apply'
 )
 $ErrorActionPreference='Stop'
 $root=(Get-Item -LiteralPath $GameFolder).FullName
@@ -23,14 +23,32 @@ $values=[ordered]@{
  AdvDisplayAmbientOcclusion=0
 }
 $backup=$path+'.glide-original'
-if($Action -eq 'Restore'){
+$visuals=$Action -in 'Clarity','Smooth','RestoreVisuals'
+if($visuals){
+ $backup=$path+'.glide-visuals'
+ # Compare two adjacent render steps without changing unrelated game preferences.
+ $detail=$Action -eq 'Clarity'
+ $values=[ordered]@{
+  Brightness='60.000000'
+  VSync=1
+  RenderScaleMenuValue=$(if($detail){'2.000000'}else{'3.000000'})
+  RenderScaleUserValue=$(if($detail){'2.000000'}else{'3.000000'})
+  PostResizeResolutionScalar=$(if($detail){'0.800000'}else{'0.700000'})
+ }
+ if($Action -ne 'RestoreVisuals' -and
+     ($text -notmatch '(?m)^FSR2=0\r?$' -or $text -notmatch '(?m)^DLSS=0\r?$' -or
+      $text -notmatch '(?m)^HDRRendering=0\r?$')){throw 'These presets require SDR, FSR 2 off and DLSS off.'}
+}
+$restore=$Action -in 'Restore','RestoreVisuals'
+if($restore){
  if(!(Test-Path -LiteralPath $backup -PathType Leaf)){throw 'Original configuration unavailable.'}
  $original=[IO.File]::ReadAllText($backup)
 }
 foreach($key in @($values.Keys)){
- $pattern='(?m)^'+$key+'=(\d+)(?=\r?$)'
+ $number=if($visuals -and $key -ne 'VSync'){'\d+(?:\.\d+)?'}else{'\d+'}
+ $pattern='(?m)^'+$key+'=('+ $number +')(?=\r?$)'
  if([regex]::Matches($text,$pattern).Count -ne 1){throw "Missing or repeated $key. No changes written."}
- if($Action -eq 'Restore'){
+ if($restore){
   $saved=[regex]::Matches($original,$pattern)
   if($saved.Count -ne 1){throw "Invalid backup entry for $key."}
   $values[$key]=$saved[0].Groups[1].Value

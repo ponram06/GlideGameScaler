@@ -600,8 +600,10 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
     bool apartment = false;
     HRESULT failure = S_OK;
     HWND out = nullptr;
-    RECT original{}, expected{};
-    GetWindowRect(game, &original);
+    RECT original{}, expected{}, originalClient{};
+    const bool haveOriginal = GetWindowRect(game, &original) && GetClientRect(game, &originalClient) &&
+                              originalClient.right > 0 && originalClient.bottom > 0;
+    bool restoreDisplayWindow = false;
     bool changed = false;
     auto log = monitored.load();
     StallLog &stalls = *log;
@@ -648,7 +650,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
         };
 
         RECT start = clientRectScreen(game);
-        if (resize && start.right > start.left && start.bottom > start.top)
+        if (resize && mode != ScaleMode::Display && start.right > start.left && start.bottom > start.top)
         {
             double f = min((integrated ? 1280. : 1600.) / (start.right - start.left),
                            (integrated ? 800. : 1000.) / (start.bottom - start.top));
@@ -674,8 +676,11 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
             heightNow = ch;
             if (!test)
             {
+                if (!haveOriginal || IsZoomed(game) || IsIconic(game))
+                    throw hresult_error(E_FAIL, L"Use a non-maximized game window for Display mode.");
                 if (!displaySession.enter(game, cw, ch))
                     throw hresult_error(E_FAIL, L"No matching display mode for this window size.");
+                restoreDisplayWindow = true;
                 outWidthNow = displaySession.targetW;
                 outHeightNow = displaySession.targetH;
                 RECT wr{};
@@ -689,10 +694,8 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 int posY = (cw == displaySession.targetW && ch == displaySession.targetH)
                                ? -borderT
                                : (displaySession.targetH - (wr.bottom - wr.top)) / 2;
-                SetWindowPos(game, nullptr, posX, posY, 0, 0,
+                SetWindowPos(game, nullptr, m.left + posX, m.top + posY, 0, 0,
                              SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-                GetWindowRect(game, &expected);
-                changed = true;
             }
             double graceUntil = milliseconds() + 500.0;
             while (!stopNow && IsWindow(game) && !IsIconic(game) &&
@@ -706,7 +709,6 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 }
                 Sleep(40);
             }
-            displaySession.restore();
         }
         else if (mode == ScaleMode::Windows)
             useDwm();
@@ -1445,7 +1447,10 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
     }
 
     boost.releaseCursorClip();
-    displaySession.restore();
+    if (!displaySession.restore())
+        errorText = L"Check your desktop resolution and refresh rate. Windows could not restore the original mode.";
+    else if (restoreDisplayWindow && !DisplaySession::restoreWindow(game, stalls.pid, original, originalClient))
+        errorText = L"Desktop restored. Check the game's window size before restarting scaling.";
     if (out)
         DestroyWindow(out);
     RECT r{};

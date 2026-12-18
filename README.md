@@ -47,11 +47,24 @@ With the game closed, use the following commands from the Glide folder. Replace 
 
 This opt-in script backs up the original screeninfo.cfg alongside it as screeninfo.cfg.glide-original. Restore changes only the graphics preset and five quality fields, preserving later changes to brightness, resolution, render scale and other preferences. It refuses missing or duplicate entries and does not edit save files. The integer settings are version-dependent. Confirm the values in the Graphics menu after launch. Lower quality can make textures softer. No driver, power-plan or registry changes are needed for this profile.
 
+### Uncharted SDR image settings
+
+Use **Clarity** for an 80% render scale, or **Smooth** for 70% if the game slows down. Both set in-game brightness to 60 and enable V-Sync to address horizontal tearing. Moving from 70% to 80% increases the internal pixel count by about 31%. V-Sync may increase input latency. Leave FSR 2, DLSS and HDR off for these profiles. Check the Display menu after launch because game versions can interpret configuration values differently.
+
+Close Uncharted and choose one command. The separate **RestoreVisuals** option restores just the five visual settings from the first visual backup, leaving graphics quality, window placement and resolution alone.
+
+~~~powershell
+.\bin\Uncharted.ps1 -GameFolder 'D:\Games\Uncharted' -Action Clarity
+.\bin\Uncharted.ps1 -GameFolder 'D:\Games\Uncharted' -Action Smooth
+.\bin\Uncharted.ps1 -GameFolder 'D:\Games\Uncharted' -Action RestoreVisuals
+~~~
+
 ## Diagnose a freeze
 
 Look in `%LOCALAPPDATA%/GlideGameScaler`. Frame diagnostics are available for FSR (0), Fast Sharp (1), Flow (2) and Eco (5). Display and Windows modes have no capture timestamps.
 
 - **last-session.txt** gives local timestamps, source process ID, frame counts, last status, and an error or exit code if observed. A game exiting after the scaler stops can leave the exit code unobserved. An active status left after an interruption does not establish what crashed.
+- **MinAvailableMiB**, **PeakGameReadMiBps**, **OnBattery** (1 on battery, 0 on AC), **PowerChanges** and **GpuAtLeast95Samples** out of **GpuSamples** summarize pressure even in Display mode. These are periodic system observations. Repeated GPU readings can include the same sample, and the counts cannot identify an individual dropped frame.
 - **last-stalls.csv** holds the most recent 256 events from a session with gaps of 65 ms or more. A session with no such gaps leaves the prior file intact. Match SessionStart to Started before comparing. Glide checkpoints changed diagnostics at most once every 15 seconds and again on stop. A crash can lose the latest entries.
 - **Fallback** records the handoff reason. **CapturePhaseMs** is the time from session start to handoff, or zero if no switch occurred. Frame counters freeze at handoff. Never divide those counts by total session duration to estimate FPS. Windows mode has no capture timestamps.
 - **EcoWorkingSetMiB** and **EcoGpuLocalMiB** show the last capture sample. Compare with **GlideWorkingSetMiB** and **GlideGpuLocalMiB** for the latest sample. GPU figures are Glide's DXGI segment usage on the primary adapter. Local and nonlocal segments are driver-defined. On integrated graphics these figures can overlap physical RAM. Do not add the counters. A negative value means unavailable.

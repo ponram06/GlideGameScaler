@@ -1,6 +1,6 @@
 #pragma once
 
-// Zero-overhead native display mode matching and guaranteed restoration.
+// Native display mode matching and best-effort restoration.
 struct DisplaySession
 {
     bool active = false;
@@ -53,7 +53,8 @@ struct DisplaySession
 
     bool enter(HWND game, int gameW, int gameH)
     {
-        restore();
+        if (!restore())
+            return false;
         deviceName = monitorDevice(game);
         const wchar_t *d = deviceName.empty() ? nullptr : deviceName.c_str();
         original = {};
@@ -83,14 +84,52 @@ struct DisplaySession
         return true;
     }
 
-    void restore()
+    bool restore()
     {
         if (!active)
-            return;
+            return true;
         const wchar_t *d = deviceName.empty() ? nullptr : deviceName.c_str();
-        ChangeDisplaySettingsExW(d, nullptr, nullptr, 0, nullptr);
+        auto previous = original;
+        previous.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+        if (ChangeDisplaySettingsExW(d, &previous, nullptr, 0, nullptr) != DISP_CHANGE_SUCCESSFUL &&
+            ChangeDisplaySettingsExW(d, nullptr, nullptr, 0, nullptr) != DISP_CHANGE_SUCCESSFUL)
+            return false;
         active = false;
         targetW = targetH = targetHz = 0;
+        DEVMODEW current{};
+        current.dmSize = sizeof(current);
+        return EnumDisplaySettingsW(d, ENUM_CURRENT_SETTINGS, &current) &&
+               current.dmPelsWidth == previous.dmPelsWidth && current.dmPelsHeight == previous.dmPelsHeight &&
+               current.dmDisplayFrequency == previous.dmDisplayFrequency;
+    }
+
+    // WM_DISPLAYCHANGE can resize the game again after the driver has
+    // returned. Wait for a stable client size, without blocking on its UI.
+    static bool restoreWindow(HWND game, DWORD owner, RECT before, RECT client)
+    {
+        unsigned stable = 0;
+        for (int step = 0; step < 24; ++step)
+        {
+            Sleep(60);
+            DWORD pid = 0;
+            RECT r{}, c{};
+            if (!GetWindowThreadProcessId(game, &pid) || pid != owner)
+                return true; // Game exited or the window handle was recycled.
+            if (IsIconic(game) || IsZoomed(game) || !GetWindowRect(game, &r) || !GetClientRect(game, &c))
+                return false;
+            const int dx = client.right - c.right, dy = client.bottom - c.bottom;
+            if (!dx && !dy && r.left == before.left && r.top == before.top)
+            {
+                if (++stable >= 6)
+                    return true;
+                continue;
+            }
+            stable = 0;
+            if (step % 4 == 0)
+                SetWindowPos(game, nullptr, before.left, before.top, r.right - r.left + dx, r.bottom - r.top + dy,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+        return false;
     }
 
     ~DisplaySession() { restore(); }

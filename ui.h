@@ -468,7 +468,7 @@ struct PanelUi
                 ch = towlower(ch);
             text(44, 574, 692, 22,
                  (fn == L"u4.exe" || fn == L"u4-l.exe" || fn == L"tll.exe")
-                     ? L"Uncharted tip: Windowed 1280×720, 16:9, 70% Render Scale, Graphics Low, FSR2 and V-Sync Off."
+                     ? L"Uncharted  •  1280×720 windowed, 80% for detail or 70% for speed. Enable V-Sync for tearing."
                      : L"Use Windowed SDR smaller than screen. Alt + Tab or F8 restores cleanly.",
                  fmtSub.get(), cMuted);
 

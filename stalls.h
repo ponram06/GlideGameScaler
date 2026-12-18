@@ -25,6 +25,8 @@ struct StallLog
     winrt::handle process;
     DWORD pid = 0;
     atomic<int> readRate{-1}, workingSet{-1};
+    // Aggregate whole-session samples even in capture-free Display mode.
+    atomic<int> minAvailable{-1}, peakReads{-1}, onBattery{-1}, samples{}, saturated{}, powerChanges{};
     atomic<bool> critical{};
     EcoPressure pressure;
     bool guard = false;
@@ -92,6 +94,23 @@ struct StallLog
                 workingSet = int(mem.WorkingSetSize >> 20);
         }
         const int physical = availableMB.load(), commit = commitHeadroom.load();
+        if (physical >= 0 && (minAvailable < 0 || physical < minAvailable))
+            minAvailable = physical;
+        peakReads = max(peakReads.load(), readRate.load());
+        SYSTEM_POWER_STATUS power{};
+        if (GetSystemPowerStatus(&power) && power.ACLineStatus <= 1)
+        {
+            int battery = power.ACLineStatus == 0;
+            const int previous = onBattery.exchange(battery);
+            if (previous >= 0 && previous != battery)
+                ++powerChanges;
+        }
+        if (gpu >= 0)
+        {
+            ++samples;
+            if (gpu >= 95)
+                ++saturated;
+        }
         const bool danger = (physical >= 0 && physical < 320) || (commit >= 0 && commit < 512);
         pressureSeconds = danger ? pressureSeconds + 1 : 0;
         if (pressureSeconds >= 3)
@@ -169,8 +188,6 @@ struct StallLog
                 if (total != written)
                     snapshot = ring;
             }
-            if (!reason && total == written && lastWrite && !captureMs.load())
-                return;
             if (total != written)
             {
                 const auto tmp = directory / L"last-stalls.tmp";
@@ -207,6 +224,9 @@ struct StallLog
             status << "\nGamePID=" << pid << "\nModeId=" << int(mode) << "\nEvents=" << total
                    << "\nSourceFrames=" << frames.load() << "\nStaleDropped=" << skipped.load()
                    << "\nAvailableMB=" << availableMB.load() << "\nCommitHeadroomMB=" << commitHeadroom.load()
+                   << "\nMinAvailableMiB=" << minAvailable.load() << "\nPeakGameReadMiBps=" << peakReads.load()
+                   << "\nOnBattery=" << onBattery.load() << "\nPowerChanges=" << powerChanges.load()
+                   << "\nGpuSamples=" << samples.load() << "\nGpuAtLeast95Samples=" << saturated.load()
                    << "\nGlideWorkingSetMiB=" << glideResident.load()
                    << "\nGlideGpuLocalMiB=" << glideLocal.load() << "\nGlideGpuNonLocalMiB=" << glideShared.load()
                    << "\nEcoWorkingSetMiB=" << captureResident.load()
