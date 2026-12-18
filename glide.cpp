@@ -60,7 +60,8 @@ fs::path home;
 atomic<int> gpu{-1}, frames{}, mixed{}, widthNow{}, heightNow{}, outWidthNow{}, outHeightNow{}, skipped{};
 atomic<int> liveGameFps{}, liveOutFps{}, liveFrameMs{};
 atomic<bool> flowPausedGpu{}, stopNow{};
-int cpu = -1, ram = 0, gb = 0, freeGbTenths = 0, displayHz = 60, cpuCores = 0;
+atomic<int> cpu{-1}, ram{}, gb{}, freeGbTenths{}, displayHz{60}, availableMB{-1};
+int cpuCores = 0;
 bool active = false, integrated = false;
 
 static constexpr int kHistCap = 60;
@@ -94,13 +95,16 @@ enum class ScaleMode : int
     FastSharp = 1,
     Flow = 2,
     Display = 3,
-    Windows = 4
+    Windows = 4,
+    Eco = 5
 };
 ScaleMode scaleMode = ScaleMode::FSR1;
-int defaultTargetFps() { return displayHz >= 110 ? 36 : 30; }
+int defaultTargetFps() { return !integrated && displayHz >= 110 ? 36 : 30; }
 bool adaptive = false, sceneryBoost = true, antiShimmer = true, gameBoost = true, showHud = true, autoWatch = false;
 int sharpLevel = 1, targetFps = 36;
 
+#include <iomanip>
+#include "stalls.h"
 #include "profiles.h"
 #include "recorder.h"
 #include "ui.h"
@@ -174,6 +178,7 @@ void sample()
     MEMORYSTATUSEX mem{sizeof(mem)};
     GlobalMemoryStatusEx(&mem);
     ram = int(mem.dwMemoryLoad);
+    availableMB = int(mem.ullAvailPhys >> 20);
     gb = int(round(mem.ullTotalPhys / 1073741824.0));
     freeGbTenths = int(round(mem.ullAvailPhys / 107374182.4));
 
@@ -187,7 +192,7 @@ void sample()
     prev.QuadPart = t;
     idlePrev.QuadPart = val(i);
 
-    gpu = -1;
+    int busiest = -1;
     if (counter && !PdhCollectQueryData(query))
     {
         DWORD n = 0, count = 0;
@@ -207,16 +212,12 @@ void sample()
                         engines[s.substr(pos)] += a[j].FmtValue.doubleValue;
                 }
                 for (auto &[s, v] : engines)
-                    gpu = max(gpu.load(), min(100, int(round(v))));
+                    busiest = max(busiest, min(100, int(round(v))));
             }
         }
     }
 
-    DEVMODEW curDm{};
-    curDm.dmSize = sizeof(curDm);
-    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &curDm) && curDm.dmDisplayFrequency > 0)
-        displayHz = int(curDm.dmDisplayFrequency);
-
+    gpu = busiest;
     {
         lock_guard<mutex> lk(histMutex);
         if (cpu >= 0)
@@ -270,7 +271,7 @@ RECT clientRectScreen(HWND w)
     return r;
 }
 
-// Scoped process, EcoQoS, power plan, GPU priority, MMCSS, timer, and cursor containment guard.
+// Scoped process, power plan, GPU priority, MMCSS, timer, and cursor containment guard.
 struct BoostGuard
 {
     bool timerSet = false;
@@ -279,27 +280,22 @@ struct BoostGuard
     winrt::handle gameProc;
     DWORD oldGamePriority = NORMAL_PRIORITY_CLASS;
     bool boostedGame = false;
-    bool clippedCursor = false;
+    bool clippedCursor = false, boostedSelf = false;
+    RECT ownedClip{};
     bool execStateSet = false;
-
-    static void disableEcoQos(HANDLE proc)
-    {
-        PROCESS_POWER_THROTTLING_STATE pts{};
-        pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-        pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-        pts.StateMask = 0;
-        SetProcessInformation(proc, ProcessPowerThrottling, &pts, sizeof(pts));
-    }
 
     void enter(HWND game, bool boostGameFlag)
     {
-        timerSet = (timeBeginPeriod(1) == TIMERR_NOERROR);
         oldSelfPriority = GetPriorityClass(GetCurrentProcess());
-        // Use ABOVE_NORMAL on Glide so compositor & DWM stay responsive without starving the game.
-        SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
-        disableEcoQos(GetCurrentProcess());
-        DWORD taskIdx = 0;
-        mmcssTask = AvSetMmThreadCharacteristicsW(L"Games", &taskIdx);
+        if (!boostGameFlag || test)
+            return;
+        timerSet = !integrated && (timeBeginPeriod(1) == TIMERR_NOERROR);
+        if (!integrated)
+        {
+            boostedSelf = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) != FALSE;
+            DWORD taskIdx = 0;
+            mmcssTask = AvSetMmThreadCharacteristicsW(L"Games", &taskIdx);
+        }
 
         if (boostGameFlag && !test)
         {
@@ -323,12 +319,12 @@ struct BoostGuard
 
             DWORD pid = 0;
             GetWindowThreadProcessId(game, &pid);
-            if (pid && pid != GetCurrentProcessId())
+            if (!integrated && pid && pid != GetCurrentProcessId())
             {
                 gameProc.attach(OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
                 if (gameProc)
                 {
-                    disableEcoQos(gameProc.get());
+
                     if (!integrated)
                     {
                         oldGamePriority = GetPriorityClass(gameProc.get());
@@ -361,11 +357,20 @@ struct BoostGuard
         if (GetCursorInfo(&ci) && !(ci.flags & CURSOR_SHOWING) && GetForegroundWindow() == game)
         {
             RECT curClip{};
-            GetClipCursor(&curClip);
-            if (curClip.left < c.left || curClip.right > c.right || curClip.top < c.top || curClip.bottom > c.bottom)
+            if (!GetClipCursor(&curClip))
+                return;
+            if (clippedCursor && !EqualRect(&curClip, &ownedClip))
+                clippedCursor = false;
+            if (EqualRect(&curClip, &c))
+                return;
+            RECT desktop{GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)};
+            desktop.right = desktop.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            desktop.bottom = desktop.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            // Respect existing game restrictions, including aim-mode recentering.
+            if ((clippedCursor || EqualRect(&curClip, &desktop)) && ClipCursor(&c))
             {
-                if (ClipCursor(&c))
-                    clippedCursor = true;
+                ownedClip = c;
+                clippedCursor = true;
             }
         }
         else
@@ -378,7 +383,9 @@ struct BoostGuard
     {
         if (clippedCursor)
         {
-            ClipCursor(nullptr);
+            RECT current{};
+            if (GetClipCursor(&current) && EqualRect(&current, &ownedClip))
+                ClipCursor(nullptr);
             clippedCursor = false;
         }
     }
@@ -393,7 +400,8 @@ struct BoostGuard
             SetThreadExecutionState(ES_CONTINUOUS);
         if (mmcssTask)
             AvRevertMmThreadCharacteristics(mmcssTask);
-        SetPriorityClass(GetCurrentProcess(), oldSelfPriority);
+        if (boostedSelf)
+            SetPriorityClass(GetCurrentProcess(), oldSelfPriority);
         if (timerSet)
             timeEndPeriod(1);
     }
@@ -464,8 +472,8 @@ struct HudRenderer
 
             SetBkMode(memDc, TRANSPARENT);
             SetTextColor(memDc, RGB(107, 239, 197));
-            auto f = CreateFont(-14, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, 0, 0, NONANTIALIASED_QUALITY, 0,
-                                L"Segoe UI");
+            auto f =
+                CreateFont(-14, 0, 0, 0, 600, 0, 0, 0, DEFAULT_CHARSET, 0, 0, NONANTIALIASED_QUALITY, 0, L"Segoe UI");
             auto old = SelectObject(memDc, f);
             RECT rc{10, 4, W - 8, H - 3};
             DrawTextW(memDc, text.c_str(), -1, &rc, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -558,6 +566,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
     RECT original{}, expected{};
     GetWindowRect(game, &original);
     bool changed = false;
+    StallLog stalls;
     BoostGuard boost;
     boost.enter(game, boostFlag);
 
@@ -654,10 +663,9 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
         }
         else if (mode == ScaleMode::Windows)
         {
-            out = CreateWindowEx(WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT |
-                                     WS_EX_LAYERED,
-                                 L"GlideOutput", L"Glide output", WS_POPUP, m.left, m.top, W, H, nullptr, nullptr,
-                                 GetModuleHandle(nullptr), nullptr);
+            out = CreateWindowEx(
+                WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED, L"GlideOutput",
+                L"Glide output", WS_POPUP, m.left, m.top, W, H, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
             if (!out)
                 throw_last_error();
             if (!SetLayeredWindowAttributes(out, 0, 255, LWA_ALPHA))
@@ -683,7 +691,8 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                                             nullptr, ctx.put()));
             auto dx = d.as<IDXGIDevice1>();
             dx->SetMaximumFrameLatency(1);
-            dx->SetGPUThreadPriority(2);
+            if (!integrated && boostFlag)
+                dx->SetGPUThreadPriority(1);
 
             Ptr<::IInspectable> inspect;
             check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dx.get(), inspect.put()));
@@ -718,13 +727,24 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
 
             bool isFlow = (mode == ScaleMode::Flow);
             bool isFsr1 = (mode == ScaleMode::FSR1);
-            bool useAntiShimmer = deShimmer && !isFlow;
+            const bool eco = mode == ScaleMode::Eco;
+            bool useAntiShimmer = deShimmer && !isFlow && !eco;
+            hudFlag = hudFlag && !eco;
+            // The composition surface includes black bars at source resolution.
+            // Copy the client directly, then let DWM stretch the surface to the monitor.
+            auto canvas = [&](int cw, int ch) {
+                const double ratio = max(double(cw) / W, double(ch) / H);
+                return SIZE{max<LONG>(cw, lround(W * ratio)), max<LONG>(ch, lround(H * ratio))};
+            };
+            RECT initial = clientRectScreen(game);
+            auto dims =
+                eco ? canvas(max(1L, initial.right - initial.left), max(1L, initial.bottom - initial.top)) : SIZE{W, H};
 
             DXGI_SWAP_CHAIN_DESC1 desc{};
-            desc.Width = W;
-            desc.Height = H;
+            desc.Width = dims.cx;
+            desc.Height = dims.cy;
             desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            desc.BufferCount = 3;
+            desc.BufferCount = (eco || integrated) ? 2 : 3;
             desc.SampleDesc.Count = 1;
             desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
             desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
@@ -747,7 +767,12 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
             check_hresult(dcomp->CreateVisual(dcompVisual.put()));
             check_hresult(dcompVisual->SetContent(swap.get()));
             check_hresult(dcompTarget->SetRoot(dcompVisual.get()));
-            check_hresult(dcomp->Commit());
+            auto commitCanvas = [&]() {
+                D2D_MATRIX_3X2_F transform = {float(W) / dims.cx, 0, 0, float(H) / dims.cy, 0, 0};
+                check_hresult(dcompVisual->SetTransform(transform));
+                check_hresult(dcomp->Commit());
+            };
+            commitCanvas();
 
             auto waitSlot = [&]() {
                 const double deadline = milliseconds() + 2000;
@@ -777,67 +802,71 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
             check_hresult(d->CreateRenderTargetView(back.get(), nullptr, rt.put()));
 
             Ptr<ID3D11VertexShader> vs;
-            auto vsCode = compileShader("vsMain", "vs_5_0");
-            check_hresult(
-                d->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, vs.put()));
-
-            auto makePs = [&](const char *entry) {
-                Ptr<ID3D11PixelShader> ps;
-                auto code = compileShader(entry, "ps_5_0");
-                check_hresult(d->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, ps.put()));
-                return ps;
-            };
-
-            Ptr<ID3D11PixelShader> psEasu, psRcas, psFastSharp, psScale, psAntiShimmer, psLuma, psCoarse, psFine, psWarp,
-                psHud;
-            psScale = makePs("psScale");
-            if (isFsr1)
-            {
-                psEasu = makePs("psEasu");
-                psRcas = makePs("psRcas");
-            }
-            else if (isFlow)
-            {
-                psFastSharp = makePs("psFastSharp");
-                psLuma = makePs("psLumaDown");
-                psCoarse = makePs("psFlowCoarse");
-                psFine = makePs("psFlowFine");
-                psWarp = makePs("psFlowWarp");
-            }
-            else
-            {
-                psFastSharp = makePs("psFastSharp");
-            }
-            if (useAntiShimmer)
-                psAntiShimmer = makePs("psAntiShimmer");
-            if (hudFlag && !test)
-                psHud = makePs("psHud");
-
-            D3D11_BUFFER_DESC cbd{};
-            cbd.ByteWidth = sizeof(ShaderParams);
-            cbd.Usage = D3D11_USAGE_DEFAULT;
-            cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            Ptr<ID3D11PixelShader> psEasu, psRcas, psFastSharp, psScale, psAntiShimmer, psLuma, psCoarse, psFine,
+                psWarp, psHud;
             Ptr<ID3D11Buffer> cbuf;
-            check_hresult(d->CreateBuffer(&cbd, nullptr, cbuf.put()));
-
-            D3D11_SAMPLER_DESC sd{};
-            sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-            sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-            Ptr<ID3D11SamplerState> samLin;
-            check_hresult(d->CreateSamplerState(&sd, samLin.put()));
-            sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-            Ptr<ID3D11SamplerState> samPt;
-            check_hresult(d->CreateSamplerState(&sd, samPt.put()));
-            ID3D11SamplerState *sams[] = {samLin.get(), samPt.get()};
-            ctx->PSSetSamplers(0, 2, sams);
-            ID3D11Buffer *cbs[] = {cbuf.get()};
-            ctx->PSSetConstantBuffers(0, 1, cbs);
-            ctx->VSSetShader(vs.get(), nullptr, 0);
-            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-
             HudRenderer hud;
-            if (hudFlag && !test)
-                hud.init(d.get());
+            if (!eco)
+            {
+                auto vsCode = compileShader("vsMain", "vs_5_0");
+                check_hresult(
+                    d->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, vs.put()));
+
+                auto makePs = [&](const char *entry) {
+                    Ptr<ID3D11PixelShader> ps;
+                    auto code = compileShader(entry, "ps_5_0");
+                    check_hresult(
+                        d->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, ps.put()));
+                    return ps;
+                };
+
+                psScale = makePs("psScale");
+                if (isFsr1)
+                {
+                    psEasu = makePs("psEasu");
+                    psRcas = makePs("psRcas");
+                }
+                else if (isFlow)
+                {
+                    psFastSharp = makePs("psFastSharp");
+                    psLuma = makePs("psLumaDown");
+                    psCoarse = makePs("psFlowCoarse");
+                    psFine = makePs("psFlowFine");
+                    psWarp = makePs("psFlowWarp");
+                }
+                else
+                {
+                    psFastSharp = makePs("psFastSharp");
+                }
+                if (useAntiShimmer)
+                    psAntiShimmer = makePs("psAntiShimmer");
+                if (hudFlag && !test)
+                    psHud = makePs("psHud");
+
+                D3D11_BUFFER_DESC cbd{};
+                cbd.ByteWidth = sizeof(ShaderParams);
+                cbd.Usage = D3D11_USAGE_DEFAULT;
+                cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                check_hresult(d->CreateBuffer(&cbd, nullptr, cbuf.put()));
+
+                D3D11_SAMPLER_DESC sd{};
+                sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+                sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+                Ptr<ID3D11SamplerState> samLin;
+                check_hresult(d->CreateSamplerState(&sd, samLin.put()));
+                sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+                Ptr<ID3D11SamplerState> samPt;
+                check_hresult(d->CreateSamplerState(&sd, samPt.put()));
+                ID3D11SamplerState *sams[] = {samLin.get(), samPt.get()};
+                ctx->PSSetSamplers(0, 2, sams);
+                ID3D11Buffer *cbs[] = {cbuf.get()};
+                ctx->PSSetConstantBuffers(0, 1, cbs);
+                ctx->VSSetShader(vs.get(), nullptr, 0);
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+                if (hudFlag && !test)
+                    hud.init(d.get());
+            }
 
             Ptr<ID3D11Texture2D> srcTex[2], stableTex, easuTex, luma4[2], luma8[2], flowCoarse, flowFine, warpTex;
             Ptr<ID3D11ShaderResourceView> srcSrv[2], stableSrv, easuSrv, luma4Srv[2], luma8Srv[2], flowCoarseSrv,
@@ -849,6 +878,8 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
             int w4 = 0, h4 = 0, w8 = 0, h8 = 0;
             int index = 0, high = 0, low = 0;
             bool history = false, visible = false, haveSlot = false, lightFallback = false;
+            bool flowHistory = false;
+            double recoverAfter = 0;
             auto last = milliseconds(), tick = last, adjust = last, fpsTick = last;
             double period = 0, targetMs = 1000.0 / max(15, tgtFps);
             int srcCountTick = 0, outCountTick = 0;
@@ -916,19 +947,22 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                         throw hresult_error(E_FAIL, L"No new frames. Try SDR windowed mode.");
                     continue;
                 }
+                auto waitStart = milliseconds();
                 if (!haveSlot && !waitSlot())
                     break;
+                stalls.queueWait += milliseconds() - waitStart;
                 haveSlot = true;
 
                 auto frame = pool.TryGetNextFrame();
                 if (!frame)
                     continue;
-                while (auto newer = pool.TryGetNextFrame())
+                if (auto newer = pool.TryGetNextFrame())
                 {
                     frame.Close();
                     frame = std::move(newer);
                     skipped++;
                 }
+                const double captured = frame.SystemRelativeTime().count() / 10000.0;
                 auto s = frame.ContentSize();
                 if (s.Width < 1 || s.Height < 1)
                     break;
@@ -959,8 +993,8 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 if (resize && now - tick >= 1000.0)
                 {
                     tick = now;
-                    high = (period > targetMs * 1.12 && (gpu < 0 || gpu >= 88)) ? high + 1 : 0;
-                    low = (period < targetMs * 0.80 && gpu >= 0 && gpu < 78) ? low + 1 : 0;
+                    high = (period > targetMs * 1.12 && gpu >= 88 && dt < 100) ? high + 1 : 0;
+                    low = (period < targetMs * 0.80 && gpu >= 0 && gpu < 78 && availableMB >= 1536) ? low + 1 : 0;
                     if (now - adjust >= 5000.0 && (high >= 3 || low >= 5))
                     {
                         adjust = now;
@@ -968,6 +1002,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                         high = low = 0;
                         if ((f < 1.0 || w * 1.08 <= min(W, integrated ? 1280 : 1600)) && fit(f))
                         {
+                            frame.Close();
                             history = false;
                             continue;
                         }
@@ -995,8 +1030,23 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                     vpX = (W - vpW) / 2;
                     vpY = (H - vpH) / 2;
 
-                    for (int j = 0; j < ((isFlow || useAntiShimmer) ? 2 : 1); j++)
-                        makeRtTex(w, h, desc.Format, srcTex[j], srcSrv[j], nullptr);
+                    if (eco)
+                    {
+                        auto next = canvas(w, h);
+                        if (next.cx != dims.cx || next.cy != dims.cy)
+                        {
+                            rt = nullptr;
+                            back = nullptr;
+                            check_hresult(swap->ResizeBuffers(0, next.cx, next.cy, DXGI_FORMAT_UNKNOWN, desc.Flags));
+                            check_hresult(swap->GetBuffer(0, IID_PPV_ARGS(back.put())));
+                            check_hresult(d->CreateRenderTargetView(back.get(), nullptr, rt.put()));
+                            dims = next;
+                            commitCanvas();
+                        }
+                    }
+                    else
+                        for (int j = 0; j < ((isFlow || useAntiShimmer) ? 2 : 1); j++)
+                            makeRtTex(w, h, desc.Format, srcTex[j], srcSrv[j], nullptr);
 
                     if (useAntiShimmer)
                         makeRtTex(w, h, desc.Format, stableTex, stableSrv, &stableRtv);
@@ -1026,6 +1076,32 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                                   .as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>()
                                   ->GetInterface(IID_PPV_ARGS(src.put())));
                 D3D11_BOX box{UINT(x), UINT(y), 0, UINT(x + w), UINT(y + h), 1};
+                if (eco)
+                {
+                    if (dims.cx != w || dims.cy != h)
+                    {
+                        constexpr float black[4] = {0, 0, 0, 1};
+                        ctx->ClearRenderTargetView(rt.get(), black);
+                    }
+                    ctx->CopySubresourceRegion(back.get(), 0, (dims.cx - w) / 2, (dims.cy - h) / 2, 0, src.get(), 0,
+                                               &box);
+                    frame.Close();
+                    auto submitStart = milliseconds();
+                    check_hresult(swap->Present(0, 0));
+                    stalls.presentTime = milliseconds() - submitStart;
+                    stalls.submitted(captured, milliseconds(), skipped);
+                    if (!visible)
+                    {
+                        ShowWindow(out, SW_SHOWNOACTIVATE);
+                        visible = true;
+                    }
+                    checkTestOutput(out);
+                    haveSlot = false;
+                    frames++;
+                    srcCountTick++;
+                    outCountTick++;
+                    continue;
+                }
                 ctx->CopySubresourceRegion(srcTex[index].get(), 0, 0, 0, 0, src.get(), 0, &box);
                 frame.Close();
 
@@ -1039,9 +1115,14 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 // drop to lightweight 1-pass bilinear scaling until cadence recovers (<55 ms).
                 if (!test)
                 {
-                    if (period > 85.0)
+                    const bool strained =
+                        (availableMB >= 0 && availableMB < 1024) || (gpu >= 95 && period > targetMs * 1.15);
+                    if (dt > 100 || period > 62 || strained)
+                    {
                         lightFallback = true;
-                    else if (period < 55.0)
+                        recoverAfter = now + 1800;
+                    }
+                    else if (now >= recoverAfter && period < targetMs * 1.08 && availableMB >= 1280)
                         lightFallback = false;
                 }
                 else
@@ -1118,11 +1199,17 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                         clearSrvs();
                     }
                     drawHud();
+                    auto submitStart = milliseconds();
                     check_hresult(swap->Present(0, 0));
+                    stalls.presentTime += milliseconds() - submitStart;
                     outCountTick++;
                 };
 
-                if (isFlow)
+                const int load = gpu.load();
+                const bool headroom = test || (!lightFallback && availableMB >= 1536 && load >= 0 &&
+                                               load < (flowHistory ? 88 : 80) && period <= 45 && dt < 70);
+                flowPausedGpu = isFlow && !headroom;
+                if (isFlow && headroom)
                 {
                     auto l4Rt = luma4Rtv[index].get();
                     D3D11_VIEWPORT vp4{0.0f, 0.0f, float(w4), float(h4), 0.0f, 1.0f};
@@ -1146,9 +1233,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                     ctx->Draw(3, 0);
                     clearSrvs();
 
-                    bool headroom = test || (gpu >= 0 && gpu < 88);
-                    flowPausedGpu = !headroom;
-                    if (history && headroom && dt >= 16.0 && dt <= 70.0 && abs(dt - period) < period * 0.40)
+                    if (history && flowHistory && dt >= 16.0 && dt <= 70.0 && abs(dt - period) < period * 0.40)
                     {
                         auto fcRt = flowCoarseRtv.get();
                         ctx->RSSetViewports(1, &vp8);
@@ -1186,12 +1271,15 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                         presentInput(warpSrv.get());
                         mixed++;
                         auto due = now + period * 0.5;
+                        waitStart = milliseconds();
                         if (!waitSlot())
                             break;
+                        stalls.queueWait += milliseconds() - waitStart;
                         sleepUntilMs(due);
                     }
                 }
 
+                flowHistory = isFlow && headroom;
                 ID3D11ShaderResourceView *activeSrcSrv = srcSrv[index].get();
                 if (useAntiShimmer && history && !lightFallback)
                 {
@@ -1209,6 +1297,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 }
 
                 presentInput(activeSrcSrv);
+                stalls.submitted(captured, milliseconds(), skipped);
                 checkTestOutput(out);
                 haveSlot = false;
                 frames++;
@@ -1231,6 +1320,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
         errorText = L"Scaling failed.";
     }
 
+    boost.releaseCursorClip();
     displaySession.restore();
     if (out)
         DestroyWindow(out);
@@ -1238,14 +1328,24 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
     if (changed && GetWindowRect(game, &r) && EqualRect(&r, &expected))
         SetWindowPos(game, nullptr, original.left, original.top, original.right - original.left,
                      original.bottom - original.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+    if (!test && stalls.count)
+    {
+        try
+        {
+            stalls.save(gameLibrary.file.parent_path(), mode);
+        }
+        catch (...)
+        {
+        }
+    }
     uninit_apartment();
     PostMessage(panel, doneMsg, 0, 0);
 }
 
 bool isUtilityExe(const wstring &filenameLower)
 {
-    static const wchar_t *skip[] = {L"unins",   L"crash",    L"redist",   L"dxsetup", L"vcredist", L"prereq",
-                                    L"cleanup", L"contig",   L"reporter", L"touchup", L"activat",  L"unitycrash"};
+    static const wchar_t *skip[] = {L"unins",   L"crash",  L"redist",   L"dxsetup", L"vcredist", L"prereq",
+                                    L"cleanup", L"contig", L"reporter", L"touchup", L"activat",  L"unitycrash"};
     for (auto *k : skip)
         if (filenameLower.find(k) != wstring::npos)
             return true;
@@ -1405,12 +1505,13 @@ void begin(HWND g)
     source = g;
     stopNow = false;
     active = true;
+    if (!test)
+        panelUi.discard(); // Release the panel's D2D surfaces before allocating the scaler.
     frames = 0;
     mixed = 0;
     errorText.clear();
     skipped = 0;
-    worker = thread(run, g, scaleMode, adaptive, sceneryBoost, antiShimmer, sharpLevel, targetFps, gameBoost,
-                    showHud);
+    worker = thread(run, g, scaleMode, adaptive, sceneryBoost, antiShimmer, sharpLevel, targetFps, gameBoost, showHud);
 }
 
 void toggleTray(HWND w, bool hide)
@@ -1447,7 +1548,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT:
-        panelUi.render(w);
+        if (active && !test)
+            ValidateRect(w, nullptr);
+        else
+            panelUi.render(w);
         return 0;
     case WM_SETCURSOR:
         if (LOWORD(b) == HTCLIENT && hoverId != HIT_NONE)
@@ -1499,6 +1603,11 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         }
         return 0;
     case WM_DROPFILES: {
+        if (active)
+        {
+            DragFinish((HDROP)a);
+            return 0;
+        }
         armUntil = 0;
         KillTimer(w, 5);
         wchar_t file[32768];
@@ -1529,8 +1638,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             {
                 armUntil = GetTickCount64() + 30000;
                 SetTimer(w, 5, 150, nullptr);
-                statusLine = L"Switch to " + fs::path(pathName).filename().wstring() +
-                             L" within 30s. F8 or Alt+Tab stops.";
+                statusLine =
+                    L"Switch to " + fs::path(pathName).filename().wstring() + L" within 30s. F8 or Alt+Tab stops.";
             }
             InvalidateRect(w, nullptr, FALSE);
             return 0;
@@ -1545,7 +1654,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         {
         case HIT_AUTOTUNE:
             gameLibrary.autoTune(pathName);
-            statusLine = L"Auto Tune applied optimal preset for your GPU and display.";
+            statusLine = L"Auto Tune applied a hardware preset. Verify performance in your game.";
             break;
         case HIT_TRAY:
             toggleTray(w, true);
@@ -1642,13 +1751,12 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             break;
         }
         default:
-            if (id >= HIT_MODE_BASE && id <= HIT_MODE_BASE + 4)
+            if (id >= HIT_MODE_BASE && id <= HIT_MODE_BASE + 5)
             {
                 scaleMode = ScaleMode(id - HIT_MODE_BASE);
                 gameLibrary.save();
-                statusLine = scaleMode == ScaleMode::Flow
-                                 ? L"Motion Flow active when GPU < 88%."
-                                 : L"Mode selected. Focus game and press F8.";
+                statusLine = scaleMode == ScaleMode::Flow ? L"Motion Flow active when GPU < 88%."
+                                                          : L"Mode selected. Focus game and press F8.";
             }
             break;
         }
@@ -1785,9 +1893,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         if (test)
         {
             wofstream log(home / L"test.log");
-            log << L"Visible marker " << testPixels << L", underlying window hit " << testHit
-                << L", panel saw overlay " << panelSawOverlay << L", output-thread hit " << overlayHit
-                << L", layered " << layeredOk << endl;
+            log << L"Visible marker " << testPixels << L", underlying window hit " << testHit << L", panel saw overlay "
+                << panelSawOverlay << L", output-thread hit " << overlayHit << L", layered " << layeredOk << endl;
             log << statusLine << L"  " << widthNow << L"x" << heightNow << L" GPU " << gpu << endl;
             DestroyWindow(w);
         }
@@ -1810,8 +1917,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             bool needFrames = (scaleMode != ScaleMode::Windows && scaleMode != ScaleMode::Display);
             bool needFlow = (scaleMode == ScaleMode::Flow);
             bool fail = test && (!testPixels || !testHit || !overlayHit || !layeredOk || panelSawOverlay ||
-                                 (scaleMode == ScaleMode::Windows ? widthNow < 1
-                                                                  : (needFrames && frames < 5)) ||
+                                 (scaleMode == ScaleMode::Windows ? widthNow < 1 : (needFrames && frames < 5)) ||
                                  (needFlow && mixed < 1) || !errorText.empty());
             PostQuitMessage(fail ? 1 : 0);
         }
@@ -1850,7 +1956,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     wstring argStr = (argc > 1 && argv[1]) ? argv[1] : L"";
-    if (argStr == L"--test-dwm")
+    if (argStr == L"--test-eco")
+    {
+        scaleMode = ScaleMode::Eco;
+        test = true;
+    }
+    else if (argStr == L"--test-dwm")
     {
         scaleMode = ScaleMode::Windows;
         test = true;
@@ -1893,8 +2004,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
 
     if (!test)
     {
-        scaleMode = integrated ? ScaleMode::FastSharp : ScaleMode::FSR1;
-        antiShimmer = !integrated;
+        gameLibrary.resetDefaults();
         gameLibrary.open();
         if (!gameLibrary.recent.empty() && argc <= 1)
         {
@@ -1927,9 +2037,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     RECT r{0, 0, PANEL_W, PANEL_H};
     AdjustWindowRect(&r, style, FALSE);
-    panel = CreateWindowEx(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Glide  /  Intelligent Game Scaler", style,
-                           CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr,
-                           instance, nullptr);
+    panel =
+        CreateWindowEx(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Glide  /  Intelligent Game Scaler", style, CW_USEDEFAULT,
+                       CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, instance, nullptr);
     if (!panel)
     {
         if (argv)
@@ -1938,8 +2048,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     }
     if (test)
     {
-        SetWindowPos(panel, HWND_TOPMOST, 150, 40, 0, 0, SWP_NOSIZE);
-        SetForegroundWindow(panel);
+        SetWindowPos(panel, HWND_TOPMOST, 150, 40, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
     }
     BOOL dark = TRUE;
     DwmSetWindowAttribute(panel, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
@@ -1949,7 +2058,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     shortcut = !test && RegisterHotKey(panel, 1, MOD_NOREPEAT, VK_F8);
     if (!test && !shortcut)
         statusLine = L"F8 hotkey busy (close older Glide or use Start scaling).";
-    ShowWindow(panel, SW_SHOW);
+    ShowWindow(panel, test ? SW_SHOWNOACTIVATE : SW_SHOW);
     UpdateWindow(panel);
     SetTimer(panel, 1, 800, nullptr);
 

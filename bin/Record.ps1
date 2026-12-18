@@ -1,7 +1,7 @@
 param(
  [ValidateSet('before','after','check','windows','display')][string]$Run='before',
  [string]$Game='u4.exe',
- [ValidateSet('FSR1','FastSharp','Flow','Display','Windows','Direct3D','Detail','Blend','Control','Unspecified')][string]$Mode='Unspecified',
+ [ValidateSet('Eco','FSR1','FastSharp','Flow','Display','Windows','Direct3D','Detail','Blend','Control','Unspecified')][string]$Mode='Unspecified',
  [ValidateRange(3,180)][int]$Seconds=60,
  [ValidateRange(0,60)][int]$Delay=12
 )
@@ -27,9 +27,25 @@ $gpu=@()
 $clock=[Diagnostics.Stopwatch]::StartNew()
 while(!$process.HasExited -and $clock.Elapsed.TotalSeconds -lt $Seconds){
  try{
-  $c=(Get-Counter '\GPU Engine(*engtype_3D)\Utilization Percentage' -ErrorAction Stop).CounterSamples
-  $totals=$c | Group-Object { $_.InstanceName -replace '^pid_\d+_','' } | ForEach-Object {($_.Group | Measure-Object CookedValue -Sum).Sum}
-  if($null -ne $totals){$gpu+=[pscustomobject]@{Seconds=[math]::Round($clock.Elapsed.TotalSeconds,2);Busy3D=[math]::Min(100.0,[double]($totals|Measure-Object -Maximum).Maximum)}}
+  $paths=@('\GPU Engine(*engtype_3D)\Utilization Percentage','\Memory\Available MBytes','\Memory\Pages Input/sec',
+           '\Processor(_Total)\% Processor Time','\GPU Adapter Memory(*)\Shared Usage','\PhysicalDisk(_Total)\Avg. Disk sec/Read')
+  $sample=Get-Counter -Counter $paths -ErrorAction SilentlyContinue
+  if(!$sample){throw 'No performance counters'}
+  $valid=@($sample.CounterSamples | Where-Object Status -in 0,1)
+  function Get-PeakCounter($suffix){
+   $peak=($valid | Where-Object Path -like "*\$suffix" | Measure-Object CookedValue -Maximum).Maximum
+   if($null -ne $peak){[math]::Round($peak,3)}
+  }
+  $totals=$valid | Where-Object Path -like '*\utilization percentage' | Group-Object { $_.InstanceName -replace '^pid_\d+_','' } | ForEach-Object {($_.Group | Measure-Object CookedValue -Sum).Sum}
+  $gpu+=[pscustomobject]@{
+   Seconds=[math]::Round($clock.Elapsed.TotalSeconds,2)
+   Busy3D=$(if($null -ne $totals){[math]::Min(100.0,[double]($totals|Measure-Object -Maximum).Maximum)})
+   AvailableMB=Get-PeakCounter 'available mbytes'
+   PagesInputPerSec=Get-PeakCounter 'pages input/sec'
+   CPUPercent=Get-PeakCounter '% processor time'
+   SharedGpuBytes=Get-PeakCounter 'shared usage'
+   DiskReadSeconds=Get-PeakCounter 'avg. disk sec/read'
+  }
  }catch{Start-Sleep -Milliseconds 900}
  Start-Sleep -Milliseconds 100
 }

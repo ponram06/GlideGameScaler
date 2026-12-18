@@ -16,7 +16,7 @@ enum HitId
     HIT_EXE = 5,
     HIT_FOLDER = 6,
     HIT_LAUNCH = 7,
-    HIT_MODE_BASE = 10, // 10..14
+    HIT_MODE_BASE = 10, // 10..15
     HIT_SCENERY = 20,
     HIT_SHIMMER = 21,
     HIT_SHARP = 22,
@@ -51,10 +51,10 @@ inline const vector<HitBox> &layoutHits()
         v.push_back({HIT_FOLDER, {284, 228, 502, 266}});
         v.push_back({HIT_LAUNCH, {526, 228, 744, 266}});
 
-        for (int i = 0; i < 5; ++i)
+        for (int i = 0; i < 6; ++i)
         {
-            int x = 26 + 147 * i;
-            v.push_back({HIT_MODE_BASE + i, {x, 306, x + 139, 356}});
+            int x = 26 + 122 * i;
+            v.push_back({HIT_MODE_BASE + i, {x, 306, x + 117, 356}});
         }
 
         // Row 1: Visuals (3 pills)
@@ -85,11 +85,20 @@ inline const vector<HitBox> &layoutHits()
     return boxes;
 }
 
+inline bool effectSupported(int id)
+{
+    if (id != HIT_HUD && id != HIT_SHARP && id != HIT_SHIMMER && id != HIT_SCENERY)
+        return true;
+    if (id == HIT_SHIMMER && scaleMode == ScaleMode::Flow)
+        return false;
+    return scaleMode == ScaleMode::FSR1 || scaleMode == ScaleMode::FastSharp || scaleMode == ScaleMode::Flow;
+}
+
 inline int hitTest(int x, int y)
 {
     POINT pt{x, y};
     for (const auto &b : layoutHits())
-        if (PtInRect(&b.rc, pt))
+        if (PtInRect(&b.rc, pt) && effectSupported(b.id))
             return b.id;
     return HIT_NONE;
 }
@@ -114,8 +123,7 @@ struct PanelUi
         if (!wic)
             CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wic.put()));
 
-        auto makeFmt = [&](float size, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT align,
-                           Ptr<IDWriteTextFormat> &out) {
+        auto makeFmt = [&](float size, DWRITE_FONT_WEIGHT w, DWRITE_TEXT_ALIGNMENT align, Ptr<IDWriteTextFormat> &out) {
             if (out)
                 return;
             check_hresult(dwrite->CreateTextFormat(L"Segoe UI", nullptr, w, DWRITE_FONT_STYLE_NORMAL,
@@ -271,8 +279,8 @@ struct PanelUi
                 Ptr<ID2D1GradientStopCollection> sc;
                 Ptr<ID2D1LinearGradientBrush> lg;
                 if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, sc.put())) &&
-                    SUCCEEDED(rt->CreateLinearGradientBrush(
-                        D2D1::LinearGradientBrushProperties({0, 0}, {0, 180}), sc.get(), lg.put())))
+                    SUCCEEDED(rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0, 0}, {0, 180}),
+                                                            sc.get(), lg.put())))
                 {
                     rt->FillRectangle(D2D1::RectF(0, 0, float(PANEL_W), 180.0f), lg.get());
                 }
@@ -367,25 +375,28 @@ struct PanelUi
 
             // Scaling & Smoothness Engine
             text(28, 284, 600, 20, L"SCALING & SMOOTHNESS ENGINE", fmtSmall.get(), cMuted);
-            const wchar_t *modes[] = {L"FSR 1.0", L"Fast Sharp", L"Motion Flow", L"Display", L"Windows"};
-            const wchar_t *subModes[] = {L"EASU + RCAS", L"1-Pass CAS", L"Optical Flow", L"0-Lag Native", L"DWM Fallback"};
+            const wchar_t *modes[] = {L"FSR 1.0", L"Fast Sharp", L"Motion Flow", L"Display", L"Windows", L"Eco"};
+            const wchar_t *subModes[] = {L"EASU + RCAS", L"1-Pass CAS", L"Optical Flow",
+                                         L"Mode switch", L"DWM",        L"Low overhead"};
             int selected = int(scaleMode);
-            for (int i = 0; i < 5; ++i)
+            for (int i = 0; i < 6; ++i)
             {
-                float x = 26.0f + 147.0f * i;
+                float x = 26.0f + 122.0f * i;
                 bool sel = (i == selected);
                 bool hov = (hoverId == HIT_MODE_BASE + i);
-                roundBox(x, 306, 139, 50, 10, sel ? (hov ? cMintHov : cMint) : (hov ? cCardHov : cCard),
+                roundBox(x, 306, 117, 50, 10, sel ? (hov ? cMintHov : cMint) : (hov ? cCardHov : cCard),
                          sel ? 0 : cBorder);
-                text(x, 310, 139, 22, modes[i], fmtLabelCenter.get(), sel ? cBg : cInk);
-                text(x, 332, 139, 18, subModes[i], fmtSmallCenter.get(), sel ? 0x162A28 : cMuted);
+                text(x, 310, 117, 22, modes[i], fmtLabelCenter.get(), sel ? cBg : cInk);
+                text(x, 332, 117, 18, subModes[i], fmtSmallCenter.get(), sel ? 0x162A28 : cMuted);
             }
             const wchar_t *modeDesc[] = {
-                L"AMD FSR 1.0 (EASU + RCAS) via DirectComposition: crisp edges & textures with zero GDI redirection lag.",
-                L"1-pass Catmull-Rom + CAS via DirectComposition: fast sharpness with minimal integrated-GPU bandwidth.",
-                L"2-level GPU Optical Flow interpolation + CAS. Auto-pauses if GPU >= 88% so base FPS never drops.",
-                L"Native hardware display switch (1280×720/800 @ 144Hz): zero capture overhead & zero mouse lag.",
-                L"Windows DWM live thumbnail compositor fallback if capture is blocked."};
+                L"Two-pass spatial scaling with edge reconstruction and sharpening.",
+                L"1-pass Catmull-Rom + CAS via DirectComposition: fast sharpness with minimal integrated-GPU "
+                L"bandwidth.",
+                L"Experimental interpolation. Pauses under load. Can add input delay.",
+                L"Temporarily changes the display mode. No capture or overlay.",
+                L"Windows DWM live thumbnail compositor fallback if capture is blocked.",
+                L"Direct copy at source size. Windows scales the image. No effects, HUD or generated frames."};
             text(28, 364, 726, 22, modeDesc[selected], fmtSub.get(), cMuted);
 
             // Visuals & Optimization Controls (2 rows of 3 pills)
@@ -398,7 +409,8 @@ struct PanelUi
                 bool on;
             };
             Pill pills[] = {
-                {HIT_SCENERY, 26, 396, 236, wstring(L"Scenery Boost: ") + (sceneryBoost ? L"ON" : L"OFF"), sceneryBoost},
+                {HIT_SCENERY, 26, 396, 236, wstring(L"Scenery Boost: ") + (sceneryBoost ? L"ON" : L"OFF"),
+                 sceneryBoost},
                 {HIT_SHIMMER, 270, 396, 240, wstring(L"Anti-Shimmer: ") + (antiShimmer ? L"ON" : L"OFF"), antiShimmer},
                 {HIT_SHARP, 518, 396, 236, sharpNames[sharpLevel], true},
                 {HIT_BOOST, 26, 438, 236, wstring(L"Power & Boost: ") + (gameBoost ? L"ON" : L"OFF"), gameBoost},
@@ -407,14 +419,18 @@ struct PanelUi
             };
             for (auto &pl : pills)
             {
+                if (!effectSupported(pl.id))
+                {
+                    pl.on = false;
+                    pl.txt = pl.txt.substr(0, pl.txt.find(L':')) + L"  /  N/A";
+                }
                 bool hov = (hoverId == pl.id);
-                roundBox(pl.x, pl.y, pl.w, 34, 9, hov ? cCardHov : (pl.on ? cCardHi : cCard),
-                         pl.on ? cMint : cBorder);
+                roundBox(pl.x, pl.y, pl.w, 34, 9, hov ? cCardHov : (pl.on ? cCardHi : cCard), pl.on ? cMint : cBorder);
                 text(pl.x, pl.y, pl.w, 34, pl.txt, fmtSmallCenter.get(), pl.on ? cMint : cMuted);
             }
 
             // Adaptive Resolution Row
-            text(28, 484, 450, 32, L"Adapt game window size automatically to hold Target FPS", fmtLabel.get(), cInk);
+            text(28, 484, 450, 32, L"Adapt resizable windows toward the FPS target", fmtLabel.get(), cInk);
             roundBox(494, 484, 144, 32, 9, hoverId == HIT_TARGET_FPS ? cCardHov : cCard, cBorder);
             text(494, 484, 144, 32, L"Target: " + to_wstring(targetFps) + L" FPS", fmtSmallCenter.get(), cMint);
             roundBox(648, 484, 106, 32, 9,
@@ -436,7 +452,7 @@ struct PanelUi
                 ch = towlower(ch);
             text(44, 574, 692, 22,
                  (fn == L"u4.exe" || fn == L"u4-l.exe" || fn == L"tll.exe")
-                     ? L"Uncharted tip: Windowed 1280×720, 80% Render Scale, FSR2 Off, V-Sync Off (try FSR 1.0 or Display)."
+                     ? L"Uncharted tip: Windowed 1280×720, 16:9, 70% Render Scale, Graphics Low, FSR2 and V-Sync Off."
                      : L"Use Windowed SDR smaller than screen. Alt + Tab or F8 restores cleanly.",
                  fmtSub.get(), cMuted);
 
@@ -459,13 +475,12 @@ struct PanelUi
                 foot = L"ACTIVE  •  " + to_wstring(widthNow) + L"×" + to_wstring(heightNow) + L" → " +
                        to_wstring(outWidthNow) + L"×" + to_wstring(outHeightNow);
                 if (liveGameFps > 0)
-                    foot += L"  •  Game " + to_wstring(liveGameFps) + L" / Out " + to_wstring(liveOutFps) + L" FPS (" +
-                            to_wstring(liveFrameMs) + L" ms)";
+                    foot += L"  •  Capture " + to_wstring(liveGameFps) + L" / Out " + to_wstring(liveOutFps) +
+                            L" FPS (" + to_wstring(liveFrameMs) + L" ms)";
             }
             else if (freeGbTenths < 16 && statusLine.find(L"Ready") == 0)
             {
-                foot = L"Low free RAM (" + freeStr +
-                       L") — close unused apps or use Display mode to avoid 1-2 FPS pagefile stutters.";
+                foot = L"Low free RAM (" + freeStr + L") — try Eco, lower textures and close unused apps.";
             }
             text(42, 702, 696, 44, foot, fmtLabel.get(), active ? cMint : (freeGbTenths < 15 ? cAmber : cMuted));
 

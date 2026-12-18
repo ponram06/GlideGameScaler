@@ -14,12 +14,32 @@ function Get-Values($Rows,$Field){
  }
 }
 $gpuFile=Join-Path $Folder 'gpu.csv'
-if(Test-Path $gpuFile){$busy=Get-Mean @(Import-Csv $gpuFile | ForEach-Object {[double]$_.Busy3D})}
+if(Test-Path $gpuFile){
+ $samples=@(Import-Csv $gpuFile)
+ $busy=Get-Mean @($samples | Where-Object {$_.Busy3D -ne ''} | ForEach-Object {[double]$_.Busy3D})
+ $memory=@($samples | Where-Object {$_.AvailableMB -ne '' -and $null -ne $_.AvailableMB} | ForEach-Object {[double]$_.AvailableMB})
+ $pages=@(Get-Values $samples PagesInputPerSec)
+ $shared=@(Get-Values $samples SharedGpuBytes)
+ $processors=@(Get-Values $samples CPUPercent)
+}
 $data=@(Import-Csv (Join-Path $Folder 'frames.csv'))
 if(!$data.Count){throw 'No presents captured. Check the process name and game state.'}
 # ETW can flush older game events when recording begins. Restrict both
 # processes to the scaler's active interval for an overlay comparison.
-$overlay=@($data | Where-Object Application -eq 'Glide.exe')
+# The Direct2D panel also presents on an 800 ms UI timer. It is not game output.
+$overlay=@()
+if($Run -eq 'after'){
+ $candidates=$data | Where-Object Application -eq 'Glide.exe' | Group-Object ProcessID,SwapChainAddress | Sort-Object Count -Descending
+ foreach($candidate in $candidates){
+  $intervals=@(Get-Values $candidate.Group 'MsBetweenPresents')
+  if($intervals.Count -lt 2){continue}
+  $panelTicks=@($intervals | Where-Object {$_ -ge 760 -and $_ -le 880}).Count
+  if($panelTicks -gt $intervals.Count*0.8){continue}
+  $overlay=@($candidate.Group)
+  break
+ }
+}
+$data=@($data | Where-Object Application -ne 'Glide.exe') + $overlay
 if($Run -eq 'after' -and $overlay.Count -gt 1){
  $first=[double]$overlay[0].TimeInMs
  $last=[double]$overlay[-1].TimeInMs
@@ -43,6 +63,7 @@ $results=foreach($app in @($Game,'Glide.exe') | Select-Object -Unique){
  if(!$clicks.Count){$clicks=@(Get-Values $rows 'ClickToPhotonLatency')}
  [pscustomobject]@{
  Run=$Run
+ Game=$Game
  Application=$app
  Presents=$rows.Count
  SpanSeconds=$span
@@ -53,18 +74,30 @@ $results=foreach($app in @($Game,'Glide.exe') | Select-Object -Unique){
  DisplayP99Ms=$(if($Run -ne 'windows' -and $sortedDisplay.Count){$sortedDisplay[[math]::Ceiling(.99*$sortedDisplay.Count)-1]})
  DisplayIntervals=$(if($Run -ne 'windows'){$display.Count})
  DisplayOver50Ms=$(if($Run -ne 'windows'){@($display | Where-Object {$_ -gt 50}).Count})
+ MaxPresentMs=$(if($times.Count){$times[-1]})
+ MaxDisplayMs=$(if($Run -ne 'windows' -and $sortedDisplay.Count){$sortedDisplay[-1]})
+ PresentOver100Ms=@($times | Where-Object {$_ -gt 100}).Count
+ PresentOver500Ms=@($times | Where-Object {$_ -ge 500}).Count
  MeanMs=Get-Mean $times
  P99Ms=$(if($times.Count){$times[[math]::Ceiling(.99*$times.Count)-1]})
  System3DPercent=$busy
+ LowestAvailableMB=$(if($memory.Count){($memory | Measure-Object -Minimum).Minimum})
+ PeakPagesInputPerSec=$(if($pages.Count){($pages|Measure-Object -Maximum).Maximum})
+ PeakSharedGpuMB=$(if($shared.Count){[math]::Round(($shared|Measure-Object -Maximum).Maximum/1MB)})
+ MeanCPUPercent=Get-Mean $processors
  MeanGpuBusyMs=Get-Mean $render
  ProcessInputEstimateMs=Get-Mean $inputs
  InputSamples=$inputs.Count
- ClickEstMs=$(if($app -ne 'Glide.exe' -and $Run -in 'before','check'){Get-Mean $clicks})
+ ClickEstMs=$(if($app -ne 'Glide.exe' -and $Run -in 'before','check','display','after'){Get-Mean $clicks})
  ClickEvents=$clicks.Count
  }
 }
 if(!$results){throw 'No matching game or scaler swap chain.'}
-if($results.Application -notcontains $Game){throw 'No game data captured.'}
+if($results.Application -notcontains $Game){
+ if($Run -ne 'after' -or !$overlay.Count){throw 'No game data captured.'}
+ Write-Warning 'Output only. Game presents and process input timing are unavailable.'
+ $results.Output='Scaler only'
+}
 if($Run -eq 'after' -and $results.Application -notcontains 'Glide.exe'){
  Write-Warning 'No active Glide output recorded. Treat this as a game-only run.'
 }

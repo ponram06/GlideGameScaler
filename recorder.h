@@ -23,11 +23,12 @@ struct Recorder
             statusLine = L"Keep Record.ps1 and PresentMon.exe beside Glide.exe.";
             return;
         }
-        wstring mode = !scaled                              ? L"check"
-                       : scaleMode == ScaleMode::Windows    ? L"windows"
-                       : scaleMode == ScaleMode::Display    ? L"display"
-                                                            : L"after";
+        wstring mode = !scaled                           ? L"check"
+                       : scaleMode == ScaleMode::Windows ? L"windows"
+                       : scaleMode == ScaleMode::Display ? L"display"
+                                                         : L"after";
         wstring label = !scaled                             ? L"Control"
+                        : scaleMode == ScaleMode::Eco       ? L"Eco"
                         : scaleMode == ScaleMode::FSR1      ? L"FSR1"
                         : scaleMode == ScaleMode::FastSharp ? L"FastSharp"
                         : scaleMode == ScaleMode::Flow      ? L"Flow"

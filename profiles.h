@@ -42,14 +42,14 @@ struct Library
     }
     void resetDefaults()
     {
-        scaleMode = integrated ? ScaleMode::FastSharp : ScaleMode::FSR1;
+        scaleMode = integrated ? ScaleMode::Eco : ScaleMode::FSR1;
         adaptive = false;
-        sceneryBoost = true;
+        sceneryBoost = !integrated;
         antiShimmer = !integrated;
         sharpLevel = 1;
         targetFps = defaultTargetFps();
         gameBoost = true;
-        showHud = true;
+        showHud = !integrated;
         autoWatch = false;
     }
     void autoTune(const wstring &path)
@@ -58,19 +58,19 @@ struct Library
         wstring fn = path.empty() ? L"" : fs::path(path).filename().wstring();
         for (auto &ch : fn)
             ch = towlower(ch);
-        // On integrated GPUs, 1-pass Fast Sharp (Catmull-Rom + CAS) saves ~65% memory bandwidth vs multi-pass.
-        scaleMode = integrated ? ScaleMode::FastSharp : ScaleMode::FSR1;
-        sceneryBoost = true;
+        // Eco keeps presentation buffers close to source size and avoids per-pixel shader passes.
+        scaleMode = integrated ? ScaleMode::Eco : ScaleMode::FSR1;
+        sceneryBoost = !integrated;
         antiShimmer = !integrated;
         sharpLevel = 1;
         gameBoost = true;
-        showHud = true;
+        showHud = !integrated;
         adaptive = false;
         targetFps = integrated ? defaultTargetFps() : (displayHz >= 110 ? 60 : 45);
         if (fn == L"u4.exe" || fn == L"u4-l.exe" || fn == L"tll.exe" || fn == L"tll-l.exe")
         {
             sharpLevel = 1;
-            sceneryBoost = true;
+            sceneryBoost = !integrated;
             gameBoost = true;
             targetFps = defaultTargetFps();
         }
@@ -83,16 +83,16 @@ struct Library
         if (!file.empty())
         {
             int m = GetPrivateProfileInt(key().c_str(), L"ModeV2", -1, file.c_str());
-            if (m >= 0 && m <= 4)
+            if (m >= 0 && m <= 5)
                 scaleMode = ScaleMode(m);
             adaptive = GetPrivateProfileInt(key().c_str(), L"Resize", 0, file.c_str()) != 0;
-            sceneryBoost = GetPrivateProfileInt(key().c_str(), L"Scenery", 1, file.c_str()) != 0;
-            antiShimmer = GetPrivateProfileInt(key().c_str(), L"AntiShimmer", 1, file.c_str()) != 0;
+            sceneryBoost = GetPrivateProfileInt(key().c_str(), L"Scenery", !integrated, file.c_str()) != 0;
+            antiShimmer = GetPrivateProfileInt(key().c_str(), L"AntiShimmer", !integrated, file.c_str()) != 0;
             sharpLevel = clamp<int>(GetPrivateProfileInt(key().c_str(), L"Sharpness", 1, file.c_str()), 0, 2);
             int tf = GetPrivateProfileInt(key().c_str(), L"TargetFps", defaultTargetFps(), file.c_str());
             targetFps = (tf == 30 || tf == 36 || tf == 40 || tf == 45 || tf == 60) ? tf : defaultTargetFps();
             gameBoost = GetPrivateProfileInt(key().c_str(), L"GameBoost", 1, file.c_str()) != 0;
-            showHud = GetPrivateProfileInt(key().c_str(), L"Hud", 1, file.c_str()) != 0;
+            showHud = GetPrivateProfileInt(key().c_str(), L"Hud", !integrated, file.c_str()) != 0;
             autoWatch = GetPrivateProfileInt(key().c_str(), L"AutoWatch", 0, file.c_str()) != 0;
         }
         erase_if(recent, [&](const auto &s) { return !_wcsicmp(s.c_str(), path.c_str()); });

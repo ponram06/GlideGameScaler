@@ -10,7 +10,11 @@ $items=foreach($dir in Get-ChildItem -LiteralPath $Root -Directory | Sort-Object
  if(!(Test-Path $csv) -or (Test-Path (Join-Path $dir.FullName 'incomplete.txt'))){continue}
  $data=@(Import-Csv -LiteralPath $csv)
  $game=$data | Where-Object Application -ne 'Glide.exe' | Select-Object -First 1
- if(!$game){continue}
+ $onlyOutput=!$game
+ if($onlyOutput){
+  if($data[0].Output -ne 'Scaler only'){continue}
+  $game=[pscustomobject]@{Run='after';Application=$data[0].Game;SpanSeconds=$data[0].SpanSeconds;System3DPercent=$data[0].System3DPercent}
+ }
  $output=$game
  if($game.Run -eq 'after'){$output=$data | Where-Object Application -eq 'Glide.exe' | Select-Object -First 1}
  if($game.Run -eq 'windows'){$output=$null}
@@ -21,7 +25,8 @@ $items=foreach($dir in Get-ChildItem -LiteralPath $Root -Directory | Sort-Object
  if(Test-Path $profile){$mode=Show-Value (Get-Content $profile -First 1)}
  $warning=''
  if($game.Coverage -ne 'Complete' -or ($game.Run -eq 'after' -and $output.Coverage -ne 'Complete')){$warning='Check coverage'}
- $cells=foreach($v in @($game.PresentFPS,$output.DisplayFPS,$game.MeanMs,$game.P99Ms,$output.DisplayP99Ms,$game.System3DPercent,$game.ProcessInputEstimateMs)){
+ if($onlyOutput){$warning='Output only'}
+ $cells=foreach($v in @($game.PresentFPS,$output.DisplayFPS,$game.MeanMs,$game.P99Ms,$output.DisplayP99Ms,$output.MaxDisplayMs,$game.PresentOver100Ms,$game.System3DPercent,$game.ProcessInputEstimateMs)){
    "<td>$(Show-Value $v)</td>"
  }
  "<tr><td><b>$name</b><small>$date</small></td><td><a href='./$($dir.Name)/summary.csv'>$mode</a><small>$(Show-Value $game.SpanSeconds) s $warning</small></td>$($cells -join '')</tr>"
@@ -37,11 +42,11 @@ table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}td,t
 td:nth-child(-n+2),th:nth-child(-n+2){text-align:left}th,small,p{color:#afc0d4}small{display:block;white-space:nowrap}th{font-size:13px}p{max-width:82ch}
 </style><body><strong>GLIDE &nbsp; / &nbsp; LOCAL RESULTS</strong><h1>Benchmark history</h1>
 <p>Compare the same game, route and render scale. Open a mode to see its CSV. A dash means the measurement is unavailable.</p>
-<section><table><thead><tr><th>Game</th><th>Mode</th><th>Game<br>FPS</th><th>Display<br>FPS</th><th>Mean<br>ms</th><th>Game p99<br>ms</th><th>Display p99<br>ms</th><th>3D<br>%</th><th>Input est.<br>ms</th></tr></thead>
+<section><table><thead><tr><th>Game</th><th>Mode</th><th>Game<br>FPS</th><th>Display<br>FPS</th><th>Mean<br>ms</th><th>Game p99<br>ms</th><th>Display p99<br>ms</th><th>Worst display<br>ms</th><th>Game gaps<br>&gt;100 ms</th><th>3D<br>%</th><th>Input est.<br>ms</th></tr></thead>
 <tbody>$($items -join '')</tbody></table></section>
 <h2>How to read the results</h2>
 <p>Game FPS counts presentation events. Display FPS follows the visible swap chain. Windows mode uses the compositor, so it has no separately measured Glide output. Its mode label records the requested test.</p>
-<p>Smaller p99 intervals mean shorter gaps among the slowest frames. Mean and game p99 describe the game process. The 3D column tracks the busiest system 3D engine.</p>
-<p>Input estimates are process-level events. They cannot establish controller-to-screen delay through a scaler. If the picture feels delayed, leave blending off and compare with Game only.</p></body></html>
+<p>Smaller p99 intervals mean shorter gaps among the slowest frames. Mean and game p99 describe the game process. The 3D column tracks the busiest system 3D engine. A 500 ms gap lasts half a second. In the CSV, PresentOver500Ms counts game or scaler intervals of at least that length.</p>
+<p>Input estimates are process-level events. They cannot establish controller-to-screen delay through a scaler. If the picture feels delayed, leave Motion Flow off and compare with Game only.</p></body></html>
 "@
 $page | Set-Content -LiteralPath (Join-Path $Root 'index.html') -Encoding UTF8
