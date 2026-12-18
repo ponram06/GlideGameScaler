@@ -45,6 +45,7 @@ struct Library
         scaleMode = ScaleMode::FSR1;
         adaptive = false;
         sceneryBoost = true;
+        antiShimmer = true;
         sharpLevel = 1;
         targetFps = defaultTargetFps();
         gameBoost = true;
@@ -60,6 +61,7 @@ struct Library
         // On integrated graphics, FSR 1.0 + Scenery Boost + Game Boost delivers crisp clarity & responsive pacing.
         scaleMode = ScaleMode::FSR1;
         sceneryBoost = true;
+        antiShimmer = true;
         sharpLevel = 1;
         gameBoost = true;
         showHud = true;
@@ -85,6 +87,7 @@ struct Library
                 scaleMode = ScaleMode(m);
             adaptive = GetPrivateProfileInt(key().c_str(), L"Resize", 0, file.c_str()) != 0;
             sceneryBoost = GetPrivateProfileInt(key().c_str(), L"Scenery", 1, file.c_str()) != 0;
+            antiShimmer = GetPrivateProfileInt(key().c_str(), L"AntiShimmer", 1, file.c_str()) != 0;
             sharpLevel = clamp<int>(GetPrivateProfileInt(key().c_str(), L"Sharpness", 1, file.c_str()), 0, 2);
             int tf = GetPrivateProfileInt(key().c_str(), L"TargetFps", defaultTargetFps(), file.c_str());
             targetFps = (tf == 30 || tf == 36 || tf == 40 || tf == 45 || tf == 60) ? tf : defaultTargetFps();
@@ -109,6 +112,7 @@ struct Library
         WritePrivateProfileString(key().c_str(), L"ModeV2", to_wstring(int(scaleMode)).c_str(), file.c_str());
         WritePrivateProfileString(key().c_str(), L"Resize", adaptive ? L"1" : L"0", file.c_str());
         WritePrivateProfileString(key().c_str(), L"Scenery", sceneryBoost ? L"1" : L"0", file.c_str());
+        WritePrivateProfileString(key().c_str(), L"AntiShimmer", antiShimmer ? L"1" : L"0", file.c_str());
         WritePrivateProfileString(key().c_str(), L"Sharpness", to_wstring(sharpLevel).c_str(), file.c_str());
         WritePrivateProfileString(key().c_str(), L"TargetFps", to_wstring(targetFps).c_str(), file.c_str());
         WritePrivateProfileString(key().c_str(), L"GameBoost", gameBoost ? L"1" : L"0", file.c_str());

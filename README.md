@@ -18,7 +18,7 @@ Glide runs 100% locally on Windows 11 x64 (DirectX 11/12 & integrated or discret
 
 | Mode | Behavior |
 | --- | --- |
-| **FSR 1.0** | Default GPU mode. Uses DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`) + AMD FidelityFX Super Resolution 1.0 (**EASU** edge-adaptive upsampling + **RCAS** contrast-adaptive sharpening) without `SetLayeredWindowAttributes` redirection stalls. |
+| **FSR 1.0** | Default GPU mode. Uses DirectComposition (`WS_EX_NOREDIRECTIONBITMAP`, triple-buffered waitable swap chain) + WGC (`MinUpdateInterval = 1ms` to unlock >60 FPS on Windows 11 24H2, borderless capture) + AMD FidelityFX Super Resolution 1.0 (**EASU** + **RCAS**). |
 | **Fast Sharp** | Ultra-lightweight 1-pass 5-tap Catmull-Rom bicubic upscaling + Contrast-Adaptive Sharpening via DirectComposition. Minimal GPU bandwidth cost. |
 | **Motion Flow** | 2-level coarse-to-fine GPU block-matching Optical Flow (`1/8` → `1/4` luma SAD search) + bidirectional motion-compensated interpolation with occlusion rejection. Automatically pauses synthesis when GPU 3D load reaches 88% so it never tanks base FPS. |
 | **Display** | Zero-overhead native display resolution switch (`ChangeDisplaySettingsExW` matching the game window's size & refresh rate) and automatic restore on `F8` / `Alt + Tab` / exit. Zero capture copy, zero overlay, zero mouse lag, and direct Independent Flip. |
@@ -26,7 +26,8 @@ Glide runs 100% locally on Windows 11 x64 (DirectX 11/12 & integrated or discret
 
 ## Visual & Latency Controls
 
-- **Scenery Boost**: Adds perceptual vibrance (boosting muted foliage/sky tones while protecting saturated hues) and a clip-free midtone S-curve directly in the final shader pass with near-zero overhead.
+- **Scenery Boost**: Adds perceptual vibrance (boosting muted foliage/sky tones while protecting saturated hues), subtle dark-shadow detail lift, and a clip-free midtone S-curve directly in the final shader pass with near-zero overhead.
+- **Anti-Shimmer**: Lightweight 3×3 neighborhood-clamped temporal stability filter that reduces foliage/grass/wire shimmering at 720p/800p without out-of-range ghosting.
 - **Sharpness (Low / Med / High)**: Tunes RCAS / CAS sharpening strength.
 - **Boost**: Enables 1 ms timer precision (`timeBeginPeriod(1)`), MMCSS `"Games"` scheduling, EcoQoS/power-throttling disable (`ProcessPowerThrottling`), temporary High Performance power plan while active (restored on exit), elevated GPU/process priority for Glide, `ABOVE_NORMAL_PRIORITY_CLASS` for the game, and smart cursor containment while the 3D camera cursor is hidden so mouse clicks do not escape a smaller window onto the desktop behind the overlay.
 - **Auto-Watch**: Automatically starts scaling after ~1.6 s whenever the selected game enters the foreground, and stops cleanly on `Alt + Tab`.

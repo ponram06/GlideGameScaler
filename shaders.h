@@ -49,6 +49,10 @@ float3 applyScenery(float3 c, float clarity)
     if (clarity <= 0.001)
         return c;
     float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+    // Subtle dark-shadow detail lift without washing out midtones/highlights.
+    float shadowLift = clarity * 0.024 * pow(saturate(1.0 - l), 3.0);
+    c = saturate(c + shadowLift);
+    l = dot(c, float3(0.2126, 0.7152, 0.0722));
     float mx = max(c.r, max(c.g, c.b));
     float mn = min(c.r, min(c.g, c.b));
     float sat = mx - mn;
@@ -58,6 +62,33 @@ float3 applyScenery(float3 c, float clarity)
     // Gentle clip-free S-curve micro-contrast in midtones.
     float3 s = c * c * (3.0 - 2.0 * c);
     return saturate(c + (clarity * 0.14) * (s - c));
+}
+
+// Neighborhood-clamped temporal anti-shimmering pass (tex0 = curr, tex1 = prev).
+float4 psAntiShimmer(VSOut v) : SV_Target
+{
+    float2 inv = invInOut.xy;
+    float3 c = tex0.SampleLevel(samPoint, v.uv, 0).rgb;
+    float3 p = tex1.SampleLevel(samPoint, v.uv, 0).rgb;
+
+    float3 mn = c;
+    float3 mx = c;
+    [unroll]
+    for (int y = -1; y <= 1; ++y)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; ++x)
+        {
+            if (x == 0 && y == 0) continue;
+            float3 n = tex0.SampleLevel(samPoint, v.uv + float2(x, y) * inv, 0).rgb;
+            mn = min(mn, n);
+            mx = max(mx, n);
+        }
+    }
+    float3 pClamped = clamp(p, mn, mx);
+    float diff = abs(luma3(c) - luma3(p));
+    float weight = 0.28 * (1.0 - smoothstep(0.03, 0.14, diff));
+    return float4(lerp(c, pClamped, weight), 1.0);
 }
 
 // Plain bilinear fallback.

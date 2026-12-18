@@ -18,5 +18,5 @@ $vc=(Get-ChildItem "$vs\VC\Tools\MSVC" -Directory | Sort-Object Name -Descending
 $sdk="$PWD\.sdk\c"
 $env:INCLUDE="$vc\include;"+(('cppwinrt','ucrt','um','shared','winrt' | ForEach-Object {"$sdk\Include\10.0.26100.0\$_"}) -join ';')
 $env:LIB="$vc\lib\x64;$sdk\um\x64;$sdk\ucrt\x64"
-& "$vc\bin\Hostx64\x64\cl.exe" /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /DUNICODE /D_UNICODE /Fo:bin\ /Fe:bin\Glide.exe glide.cpp /link /subsystem:windows windowsapp.lib d3d11.lib dxgi.lib d3dcompiler.lib dcomp.lib winmm.lib avrt.lib powrprof.lib user32.lib gdi32.lib shell32.lib ole32.lib dwmapi.lib pdh.lib uuid.lib
+& "$vc\bin\Hostx64\x64\cl.exe" /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /DUNICODE /D_UNICODE /Fo:bin\ /Fe:bin\Glide.exe glide.cpp /link /subsystem:windows windowsapp.lib d3d11.lib dxgi.lib d3dcompiler.lib dcomp.lib d2d1.lib dwrite.lib windowscodecs.lib winmm.lib avrt.lib powrprof.lib user32.lib gdi32.lib shell32.lib ole32.lib dwmapi.lib pdh.lib uuid.lib
 if($LASTEXITCODE){throw 'Compile failed'}
