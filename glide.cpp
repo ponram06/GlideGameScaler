@@ -75,6 +75,7 @@ bool active = false, integrated = false;
 
 thread telemetryThread;
 atomic<bool> telemetryStop{};
+winrt::handle telemetryExit;
 HICON gameIcon = nullptr;
 HICON appIcon = nullptr;
 bool inTray = false;
@@ -203,11 +204,11 @@ constexpr UINT trayMsg = WM_APP + 2;
 PDH_HQUERY query{};
 PDH_HCOUNTER counter{};
 
-void sample(bool updateGpu = true)
+int sample(bool updateGpu = true, DWORD gamePid = 0)
 {
     MEMORYSTATUSEX mem{sizeof(mem)};
     if (!GlobalMemoryStatusEx(&mem))
-        return;
+        return -1;
     commitHeadroom = int(mem.ullAvailPageFile >> 20);
     ram = int(mem.dwMemoryLoad);
     availableMB = int(mem.ullAvailPhys >> 20);
@@ -225,8 +226,9 @@ void sample(bool updateGpu = true)
     idlePrev.QuadPart = val(i);
 
     if (!updateGpu)
-        return;
-    int busiest = -1;
+        return -1;
+    int busiest = -1, gameBusy = -1;
+    const wstring prefix = L"pid_" + to_wstring(gamePid) + L"_";
     if (counter && !PdhCollectQueryData(query))
     {
         DWORD n = 0, count = 0;
@@ -238,24 +240,41 @@ void sample(bool updateGpu = true)
             auto a = (PDH_FMT_COUNTERVALUE_ITEM_W *)buf.data();
             if (!PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &n, &count, a))
             {
-                map<wstring_view, double> engines;
+                // Reuse the counter buffer. Usually only one or two physical
+                // 3D engines are present, even with hundreds of processes.
+                struct Engine { wstring_view key; double total, game; bool found; };
+                static vector<Engine> engines;
+                engines.clear();
                 for (DWORD j = 0; j < count; j++)
                 {
                     if (!a[j].szName)
                         continue;
                     wstring_view s = a[j].szName;
                     auto pos = s.find(L"luid_");
-                    if (pos != s.npos && s.find(L"engtype_3D") != s.npos && a[j].FmtValue.CStatus <= 1)
-                        engines[s.substr(pos)] += a[j].FmtValue.doubleValue;
+                    if (pos == s.npos || a[j].FmtValue.CStatus > 1 ||
+                        (s.find(L"engtype_3D") == s.npos && s.find(L"engtype_3d") == s.npos)) continue;
+                    const auto key = s.substr(pos);
+                    auto it = find_if(engines.begin(), engines.end(), [&](auto &e){ return e.key == key; });
+                    auto &engine = it == engines.end() ? engines.emplace_back(Engine{key,0,0,false}) : *it;
+                    engine.total += a[j].FmtValue.doubleValue;
+                    if (gamePid && s.starts_with(prefix))
+                    {
+                        engine.game += a[j].FmtValue.doubleValue;
+                        engine.found = true;
+                    }
                 }
-                for (auto &[s, v] : engines)
-                    busiest = max(busiest, min(100, int(round(v))));
+                for (const auto &e : engines)
+                {
+                    busiest = max(busiest, min(100, int(round(e.total))));
+                    if (e.found) gameBusy = max(gameBusy, min(100, int(round(e.game))));
+                }
             }
         }
     }
 
     gpu = busiest;
     lastGpuSample = GetTickCount64();
+    return gameBusy;
 }
 
 void telemetryLoop()
@@ -266,10 +285,12 @@ void telemetryLoop()
         auto session = monitored.load();
         try
         {
-            sample(!session || !session->slowGpuPoll || GetTickCount64() - lastGpuSample.load() >= 2900);
+            const bool poll = !session || !session->slowGpuPoll ||
+                              GetTickCount64() - lastGpuSample.load() >= session->gpuInterval();
+            const int gameGpu = sample(poll, session ? session->pid : 0);
             if (session)
             {
-                session->samplePressure();
+                session->samplePressure(gameGpu);
                 session->checkpoint();
             }
         }
@@ -277,8 +298,8 @@ void telemetryLoop()
         {
             gpu = -1;
         }
-        for (int s = 0; s < 10 && !telemetryStop; ++s)
-            Sleep(100);
+        if (telemetryExit) WaitForSingleObject(telemetryExit.get(), 1000);
+        else Sleep(1000);
     }
 }
 
@@ -2604,6 +2625,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     }
     try
     {
+        telemetryExit.attach(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         telemetryThread = thread(telemetryLoop);
     }
     catch (...)
@@ -2655,6 +2677,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
         DispatchMessage(&msg);
     }
     telemetryStop = true;
+    if (telemetryExit) SetEvent(telemetryExit.get());
     if (telemetryThread.joinable())
         telemetryThread.join();
     if (query)

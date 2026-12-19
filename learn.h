@@ -20,6 +20,7 @@ struct Training
         tune::Reading rate;
         int load, free, reads, battery, mode;
         tune::Pace pace;
+        int gameGpu;
     };
     struct Phase
     {
@@ -38,6 +39,7 @@ struct Training
     fs::path file;
     wstring context;
     tune::Bandit bandit;
+    tune::DirectLoad directLoad;
     tune::Counter counter, captureCounter;
     tune::Pressure pressure;
     atomic<bool> light{};
@@ -94,10 +96,10 @@ struct Training
         {
             wchar_t buf[64]{};
             GetPrivateProfileStringW(context.c_str(), modeName(i), L"", buf, 64, file.c_str());
-            int n, points, blocked, missing = 0, automatic = 0;
-            if (swscanf_s(buf, L"%d,%d,%d,%d,%d", &n, &points, &blocked, &missing, &automatic) >= 3 && n >= 0 && n <= 10000 &&
+            int n, points, blocked, missing = 0, automatic = 0, limited = 0;
+            if (swscanf_s(buf, L"%d,%d,%d,%d,%d,%d", &n, &points, &blocked, &missing, &automatic, &limited) >= 3 && n >= 0 && n <= 10000 &&
                 points >= 0 && points <= 10000 && (blocked == 0 || blocked == 1))
-                bandit.modes[i] = {n, points / 10000., blocked == 1, missing == 1, blocked && automatic == 1};
+                bandit.modes[i] = {n, points / 10000., blocked == 1, missing == 1, blocked && automatic == 1, limited == 1};
         }
     }
 
@@ -107,7 +109,7 @@ struct Training
         const auto &arm = bandit.modes[mode];
         wstring data = to_wstring(arm.runs) + L"," + to_wstring(lround(arm.mean * 10000)) +
                        (arm.blocked ? L",1" : L",0") + (arm.noSignal ? L",1" : L",0") +
-                       (arm.automaticBlock ? L",1" : L",0");
+                       (arm.automaticBlock ? L",1" : L",0") + (arm.gpuLimited ? L",1" : L",0");
         return WritePrivateProfileStringW(context.c_str(), modeName(mode), data.c_str(), file.c_str()) != FALSE;
     }
 
@@ -158,6 +160,9 @@ struct Training
 
     int nextMode() const
     {
+        const auto &display = bandit.modes[int(ScaleMode::Display)];
+        if (base == int(ScaleMode::Display) && display.gpuLimited && !display.blocked && !display.noSignal)
+            return base;
         // A native cap in Display mode can leave the game GPU-bound even with
         // no scaler running. Avoid adding untested capture work in that case.
         bool direct = syncedLimit && base == int(ScaleMode::Display);
@@ -167,7 +172,7 @@ struct Training
     bool captures() const { return selected != int(ScaleMode::Display) && selected != int(ScaleMode::Windows); }
 
     void poll(HANDLE proc, int load, int free, int reads, int battery, bool handoff, unsigned submitted,
-              tune::Pace pace)
+              tune::Pace pace, int gameGpu)
     {
         if (!enabled) return;
         lock_guard<mutex> lock(gate);
@@ -193,11 +198,11 @@ struct Training
         if (now - (handoff ? transition : started) < 4000)
             return;
         record(unsigned((now - started) / 1000), process, source, captureMode, load, free, reads,
-               battery, handoff, pace);
+               battery, handoff, pace, gameGpu);
     }
 
     void record(unsigned second, double process, double source, bool captureMode, int load, int free,
-                int reads, int battery, bool handoff, tune::Pace pace)
+                int reads, int battery, bool handoff, tune::Pace pace, int gameGpu = -1)
     {
         auto r = tune::measure(process, source, captureMode);
         auto &part = handoff ? after : primary;
@@ -231,7 +236,9 @@ struct Training
         processTenths = tenths(r.process);
         rateTenths = tenths(r.effective);
         captureTenths = tenths(r.capture);
-        rows.push_back({second, r, load, free, reads, battery, handoff ? int(ScaleMode::Windows) : selected, pace});
+        if (selected == int(ScaleMode::Display) && !handoff)
+            directLoad.add(gameGpu, r.process, target);
+        rows.push_back({second, r, load, free, reads, battery, handoff ? int(ScaleMode::Windows) : selected, pace, gameGpu});
         light = pressure.update(r.effective, target, load, free);
         if (allowRescue && valid && !handoff && rescueMode < 0)
             rescueMode = bandit.rescue(selected, s, part.invalid, part.silent);
@@ -263,6 +270,8 @@ struct Training
             return false;
         }
         arm.observe(pressureExit ? min(.70, s.reward()) : s.reward());
+        if (mode == int(ScaleMode::Display) && directLoad.polls >= 5)
+            arm.gpuLimited = directLoad.constrained();
         if (saveArm(mode)) return true;
         summary = L"Could not save local learning data.";
         return false;
@@ -293,6 +302,7 @@ struct Training
                 if (policy == 2)
                 {
                     int next = nextMode();
+                    if (directLoad.constrained()) summary += L"  •  Game GPU saturated";
                     if (next >= 0) summary += L"  •  Next: " + wstring(modeName(next));
                 }
             }
@@ -304,7 +314,7 @@ struct Training
             const auto tmp = folder / L"last-rates.tmp";
             ofstream log(tmp, ios::trunc);
             log << "Second,ProcessFramesPerSecond,Gpu3DPercent,AvailableMiB,GameReadMiBps,OnBattery,ModeId,"
-                   "CaptureFPS,EffectiveFPS,Source,SubmitGaps65,QueueGaps,SubmitGaps100\n"
+                   "CaptureFPS,EffectiveFPS,Source,SubmitGaps65,QueueGaps,SubmitGaps100,GameGpu3DPercent\n"
                 << fixed << setprecision(2);
             for (auto &s : rows)
             {
@@ -316,7 +326,9 @@ struct Training
                 if (s.rate.effective >= 0) log << s.rate.effective;
                 log << ',' << (s.rate.fallback ? "capture" : s.rate.process < 0 ? "unavailable" :
                                s.rate.capture >= 0 ? "min(process|capture)" : "process")
-                    << ',' << s.pace.gaps << ',' << s.pace.queued << ',' << s.pace.severe << '\n';
+                    << ',' << s.pace.gaps << ',' << s.pace.queued << ',' << s.pace.severe << ',';
+                if (s.gameGpu >= 0) log << s.gameGpu;
+                log << '\n';
             }
             log.close();
             if (log)

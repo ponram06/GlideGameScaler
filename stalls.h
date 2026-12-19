@@ -46,6 +46,11 @@ struct StallLog
     Ptr<IDXGIAdapter3> adapter;
     ULONGLONG openedTick = 0;
     bool slowGpuPoll = false, finished = false;
+    unsigned busyPolls = 0; // owned by telemetry thread
+    unsigned gpuInterval() const
+    {
+        return mode == ScaleMode::Display && busyPolls >= 3 ? 5900 : 2900;
+    }
     ULONGLONG prevBytes = 0, prevTick = 0, lastWrite = 0;
     unsigned pressureSeconds = 0;
     bool tightStart = false, heapCleaned = false, pressureOverride = false;
@@ -72,7 +77,7 @@ struct StallLog
         if (gpuAdapter)
             adapter.copy_from(gpuAdapter);
         directory = dir;
-        pending.reserve(512);
+        if (selected != ScaleMode::Display) pending.reserve(512);
         if (!dir.empty())
         {
             wchar_t name[96]{};
@@ -86,9 +91,10 @@ struct StallLog
     }
 
     // Only called by the telemetry thread. Brief dips do not stop scaling.
-    void samplePressure()
+    void samplePressure(int gameGpu)
     {
         const auto now = GetTickCount64();
+        if (gameGpu >= 0) busyPolls = gameGpu >= 95 ? min(3u, busyPolls + 1) : 0;
         PROCESS_MEMORY_COUNTERS self{};
         if (K32GetProcessMemoryInfo(GetCurrentProcess(), &self, sizeof(self)))
             glideResident = int(self.WorkingSetSize >> 20);
@@ -146,7 +152,7 @@ struct StallLog
             pace = {};
         }
         training.poll(process.get(), gpu.load(), physical, readRate.load(), onBattery.load(),
-                      captureMs.load() != 0, unsigned(frames.load()), interval);
+                      captureMs.load() != 0, unsigned(frames.load()), interval, gameGpu);
         const bool danger = (physical >= 0 && physical < 320) || (commit >= 0 && commit < 512);
         pressureSeconds = danger ? pressureSeconds + 1 : 0;
         if (pressureSeconds >= 3)
@@ -216,7 +222,7 @@ struct StallLog
                 finished = true;
             unsigned total;
             vector<Gap> snapshot;
-            snapshot.reserve(512);
+            if (mode != ScaleMode::Display) snapshot.reserve(512);
             {
                 lock_guard<mutex> lock(events);
                 total = count;
@@ -293,6 +299,11 @@ struct StallLog
                         status << '\n' << prefix << "EffectiveFPS=" << p.score.total / p.score.count;
                 };
                 writePhase("", training.primary);
+                if (mode == ScaleMode::Display)
+                    status << "\nGameGpuPolls=" << training.directLoad.polls
+                           << "\nGameGpuSaturated=" << training.directLoad.saturated
+                           << "\nGameGpuSlow=" << training.directLoad.slow
+                           << "\nGameGpuLimited=" << training.directLoad.constrained();
                 if (captureMs) writePhase("AfterSwitch", training.after);
                 status << "\nRatesSaved=" << int(training.ratesSaved);
             }

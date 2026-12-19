@@ -137,6 +137,40 @@ inline int testLearning(const fs::path &dir)
     replay.base = 3;
     replay.syncedLimit = 30;
     VERIFY(replay.nextMode() == 3);
+    // A slow game at GPU saturation must not trigger capture experiments.
+    // Cached system readings and unrelated busy applications do not count.
+    Training direct;
+    direct.context = trial.context;
+    direct.file = modelFile(dir, L"direct");
+    direct.base = direct.selected = 3;
+    direct.enabled = true;
+    direct.policy = 2;
+    direct.target = 30;
+    for (unsigned i = 0; i < 30; ++i)
+        direct.record(i, 21, -1, false, 100, 2200, 2, 0, false, {}, i % 6 ? -1 : 99);
+    VERIFY(direct.directLoad.polls == 5 && direct.directLoad.constrained());
+    direct.finish(true, false, dir);
+    Training heavy;
+    heavy.context = direct.context;
+    heavy.file = direct.file;
+    heavy.base = heavy.selected = 3;
+    heavy.enabled = true;
+    heavy.policy = 2;
+    heavy.load();
+    VERIFY(heavy.nextMode() == 3 && heavy.bandit.modes[3].gpuLimited);
+    heavy.bandit.modes[3].blocked = true;
+    VERIFY(heavy.nextMode() != 3);
+    heavy.bandit.modes[3].blocked = false;
+    for (unsigned i = 0; i < 30; ++i)
+        heavy.record(i, 24, -1, false, 100, 2200, 2, 0, false, {}, i % 3 ? -1 : 40);
+    heavy.finish(true, false, dir);
+    VERIFY(!heavy.bandit.modes[3].gpuLimited && heavy.nextMode() == 5);
+    StallLog polling;
+    polling.mode = ScaleMode::Display;
+    polling.busyPolls = 3;
+    VERIFY(polling.gpuInterval() == 5900);
+    polling.mode = ScaleMode::Eco;
+    VERIFY(polling.gpuInterval() == 2900);
     Training other;
     other.context = L"fixture-battery";
     other.file = t.file;

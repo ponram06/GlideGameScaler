@@ -95,6 +95,25 @@ struct Score
     double reward() const { return count ? utility / count : 0; }
 };
 
+// Count only independent per-game GPU polls paired with valid frame rates.
+// Never infer game pressure from a busy browser or a repeated PDH sample.
+struct DirectLoad
+{
+    unsigned polls = 0, saturated = 0, slow = 0;
+    void add(int gameGpu, double fps, int target)
+    {
+        if (gameGpu < 0 || !(fps > 0) || target <= 0) return;
+        ++polls;
+        if (gameGpu < 95) return;
+        ++saturated;
+        if (fps < .90 * target) ++slow;
+    }
+    bool constrained() const
+    {
+        return polls >= 5 && saturated * 5 >= polls * 4 && slow >= 2 && slow * 5 >= polls;
+    }
+};
+
 struct Arm
 {
     int runs = 0;
@@ -102,6 +121,7 @@ struct Arm
     bool blocked = false;
     bool noSignal = false;
     bool automaticBlock = false;
+    bool gpuLimited = false;
     void observe(double reward)
     {
         if (!std::isfinite(reward) || reward < 0 || reward > 1)
