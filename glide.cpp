@@ -755,6 +755,8 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
 
         if (mode == ScaleMode::Display)
         {
+            // This worker only watches focus after setup. Leave the game's
+            // render and input threads alone, even on a shared CPU/GPU budget.
             RECT c = clientRectScreen(game);
             int cw = max<int>(640, c.right - c.left);
             int ch = max<int>(480, c.bottom - c.top);
@@ -785,6 +787,9 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                              SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             }
             double graceUntil = milliseconds() + 500.0;
+            const int previousPriority = GetThreadPriority(GetCurrentThread());
+            const bool lowered = !test && previousPriority == THREAD_PRIORITY_NORMAL &&
+                                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             while (!stopNow && IsWindow(game) && !IsIconic(game) &&
                    (test || milliseconds() < graceUntil || GetForegroundWindow() == game))
             {
@@ -794,8 +799,10 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                     TranslateMessage(&msg);
                     DispatchMessage(&msg);
                 }
-                Sleep(40);
+                // Wake on messages without requesting a high-resolution timer.
+                MsgWaitForMultipleObjectsEx(0, nullptr, 40, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
+            if (lowered) SetThreadPriority(GetCurrentThread(), previousPriority);
         }
         else if (mode == ScaleMode::Windows)
             useDwm();
