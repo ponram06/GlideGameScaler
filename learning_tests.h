@@ -7,6 +7,13 @@ inline int testLearning(const fs::path &dir)
     fs::create_directories(dir);
 #define VERIFY(condition) do { if (!(condition)) return __LINE__; } while (false)
     // Test profile selection as used by F8, isolated from the user's library.
+    VERIFY(!hotkeyTarget(L"ChatGPT.EXE", L"", false));
+    VERIFY(!hotkeyTarget(L"", L"u4.exe", false));
+    VERIFY(!hotkeyTarget(L"B/u4.exe", L"A/u4.exe", true));
+    VERIFY(hotkeyTarget(L"A/U4.exe", L"A/u4.exe", true));
+    VERIFY(hotkeyTarget(L"B/game.exe", L"A/u4.exe", false));
+    VERIFY(tightMemory(750, 7000) && tightMemory(2000, 1000));
+    VERIFY(!tightMemory(-1, -1) && !tightMemory(1280, 1536));
     Library library;
     library.file = dir / L"profiles.ini";
     integrated = true;

@@ -120,6 +120,21 @@ wstring lastContext;
 fs::path lastModel;
 int lastChoice = -1;
 #include "profiles.h"
+bool hotkeyTarget(const wstring &path, const wstring &selected, bool pinned)
+{
+    if (path.empty() || (pinned && _wcsicmp(path.c_str(), selected.c_str()))) return false;
+    const auto exe = fs::path(path).filename().wstring();
+    for (auto name : {L"ChatGPT.exe", L"Codex.exe", L"explorer.exe", L"ApplicationFrameHost.exe",
+                      L"chrome.exe", L"msedge.exe", L"firefox.exe", L"Discord.exe", L"steam.exe",
+                      L"steamwebhelper.exe", L"WindowsTerminal.exe", L"SearchHost.exe"})
+        if (!_wcsicmp(exe.c_str(), name)) return false;
+    return true;
+}
+
+constexpr bool tightMemory(int freeMiB, int commitMiB)
+{
+    return (freeMiB >= 0 && freeMiB < 1280) || (commitMiB >= 0 && commitMiB < 1536);
+}
 #include "learning_tests.h"
 #include "recorder.h"
 #include "ui.h"
@@ -1660,25 +1675,36 @@ wstring processPath(HWND game)
 
 // Only scan while the panel is visible. Match the full image path so
 // different games with identically named launchers cannot share an action.
-void refreshGameOpen()
+bool selectedWindowOpen()
 {
-    gameOpen = false;
-    if (test || pathName.empty() || active || inTray)
-        return;
-    EnumWindows([](HWND h, LPARAM) -> BOOL {
+    if (pathName.empty()) return false;
+    bool found = false;
+    EnumWindows([](HWND h, LPARAM data) -> BOOL {
         if (h != panel && IsWindowVisible(h) && !GetWindow(h, GW_OWNER) &&
             !_wcsicmp(processPath(h).c_str(), pathName.c_str()))
         {
-            gameOpen = true;
+            *reinterpret_cast<bool *>(data) = true;
             return FALSE;
         }
         return TRUE;
-    }, 0);
+    }, reinterpret_cast<LPARAM>(&found));
+    return found;
+}
+
+void refreshGameOpen()
+{
+    gameOpen = !test && !active && !inTray && selectedWindowOpen();
     if (gameOpen) launchUntil = 0;
 }
 
 void begin(HWND g, int rescue = -1)
 {
+    if (!test && (pathName.empty() || g != GetForegroundWindow() ||
+                  _wcsicmp(processPath(g).c_str(), pathName.c_str())))
+    {
+        statusLine = L"Focus the selected game and press F8.";
+        return;
+    }
     armUntil = 0;
     KillTimer(panel, 5);
     widthNow = heightNow = outWidthNow = outHeightNow = 0;
@@ -1705,6 +1731,16 @@ void begin(HWND g, int rescue = -1)
             fs::create_directories(dir);
         }
         bool benchmark = !!recorder.process;
+        if (!test && !benchmark && rescue < 0)
+        {
+            // Release unused Glide heap pages after retiring the UI and prior session.
+            // Never evict game pages or run a periodic working-set trim.
+            MEMORYSTATUSEX mem{sizeof(mem)};
+            if (GlobalMemoryStatusEx(&mem))
+                log->tightStart = tightMemory(int(mem.ullAvailPhys >> 20), int(mem.ullAvailPageFile >> 20));
+            HEAP_OPTIMIZE_RESOURCES_INFORMATION opt{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0};
+            log->heapCleaned = !!HeapSetInformation(nullptr, HeapOptimizeResources, &opt, sizeof(opt));
+        }
         bool identified = !test && !pathName.empty() && !_wcsicmp(processPath(g).c_str(), pathName.c_str());
         if (identified)
             log->training.syncedLimit = syncedFrameLimit(pathName);
@@ -1742,6 +1778,19 @@ void begin(HWND g, int rescue = -1)
             InvalidateRect(panel, nullptr, FALSE);
             manualPauseUntilSwitch = true;
             return;
+        }
+        // Avoid allocating capture surfaces only to tear them down seconds later.
+        auto &t = log->training;
+        if (log->tightStart && t.enabled && learning == 2 && ecoGuard)
+        {
+            const auto lean = scaleMode == ScaleMode::Display ? ScaleMode::Display : ScaleMode::Windows;
+            const auto &history = t.bandit.modes[int(lean)];
+            if (t.captures() && !history.blocked && !history.noSignal)
+            {
+                chosen = lean;
+                t.selected = int(chosen);
+            }
+            if (!t.captures()) t.allowRescue = false;
         }
         // Keep measured runs on the explicitly selected backend.
         log->open(dir, chosen, adaptive, !test && ecoGuard && !benchmark && rescue < 0, telemetryAdapter.get());
@@ -2309,7 +2358,15 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         // F8 can be used without the launcher. Do not train one game's
         // profile on a different foreground process.
         auto actual = processPath(g);
-        if (!actual.empty() && _wcsicmp(actual.c_str(), pathName.c_str()) && !recorder.process)
+        bool different = _wcsicmp(actual.c_str(), pathName.c_str()) != 0;
+        if (!hotkeyTarget(actual, pathName, recorder.process || (different && selectedWindowOpen())) ||
+            g != GetForegroundWindow())
+        {
+            statusLine = L"Focus your game or select a different running game in Glide.";
+            InvalidateRect(panel, nullptr, FALSE);
+            return 0;
+        }
+        if (different)
             choose(actual);
         begin(g);
         return 0;
