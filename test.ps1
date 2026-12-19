@@ -34,16 +34,34 @@ if($Soak){
  $dir='bin/runs/self-test'
  $session=Get-Content "$dir/last-session.txt" -Raw |ConvertFrom-StringData
  if($session.GamePID -ne $p.Id -or $session.End -ne 'stopped'){throw 'Missing final diagnostic checkpoint'}
- if($session.ProcessCounterAvailable -eq '1'){
-  $rates=@(Import-Csv "$dir/last-rates.csv" | Where-Object {[double]$_.ProcessFramesPerSecond -gt 0})
-  if($rates.Count -lt 10){throw 'Missing process frame counter samples from test panel'}
-  Write-Output "Recorded $($rates.Count) nonzero Windows counter samples in the test panel."
-  if($rates.Count -ge 20 -and $session.PowerChanges -eq '0'){
+ $samples=@(Import-Csv "$dir/last-rates.csv")
+ $rates=@($samples | Where-Object {[double]$_.EffectiveFPS -gt 0})
+ if($rates.Count -lt 20){throw 'Missing capture or process rate samples from test panel'}
+ Write-Output "Recorded $($rates.Count) effective samples and $($session.ProcessSamples) Windows counter samples."
+ if($session.PowerChanges -eq '0'){
    if(!(Select-String -Path bin/test.log -Pattern 'Next: ' -Quiet)){throw 'No Auto choice after the test session'}
    Write-Output 'Auto scored the test panel and chose a mode for the next activation.'
-  }
  }
  $events=@(Import-Csv "$dir/last-stalls.csv" | Where-Object SessionStart -eq $session.Started)
  if(!$events.Count -or $events.Count -ne [int]$session.Events){throw 'Missing capture gaps from deliberate test pauses'}
  Write-Output "Eco soak passed. $($events.Count) gaps including deliberate pauses. Peak sampled working set $([math]::Round($peak/1MB,1)) MiB."
+ # Real DWM and capture windows. Suppress just the optional process query.
+ $p=Start-Process .\bin\Glide.exe -ArgumentList '--test-rescue' -PassThru
+ if(!$p.WaitForExit(70000) -or $p.ExitCode){throw 'Automatic recovery test failed. See bin/test.log.'}
+ $dir='bin/runs/rescue-test'
+ $session=Get-Content "$dir/last-session.txt" -Raw |ConvertFrom-StringData
+ if($session.GamePID -ne $p.Id -or $session.ModeId -ne '5' -or $session.ProcessSamples -ne '0'){
+  throw 'Expected Eco after an unmeasurable Windows trial'
+ }
+ $rates=@(Import-Csv "$dir/last-rates.csv")
+ if(@($rates | Where-Object {$_.ProcessFramesPerSecond}).Count -or
+    @($rates | Where-Object {$_.Source -eq 'capture' -and [double]$_.CaptureFPS -gt 0}).Count -lt 20){
+  throw 'Missing or mislabeled capture fallback'
+ }
+ $saved=@(Get-ChildItem "$dir/sessions/learn-panel-$($p.Id)-*/*/last-session.txt" |
+          Sort-Object FullName | Select-Object -Last 2)
+ if($saved.Count -ne 2 -or !(Select-String -Path $saved[0].FullName -Pattern '^ModeId=4$' -Quiet)){
+  throw 'Missing archived Windows phase'
+ }
+ Write-Output 'Auto switched from Windows to Eco and scored capture without a process counter.'
 }

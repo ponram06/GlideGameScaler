@@ -28,11 +28,23 @@ No setup is required. New games and profiles using the earlier Observe default s
 
 Play normally for at least 30 seconds. When scaling stops, Auto saves eligible scores and shows its next choice for the same setup. Repeating similar scenes makes comparisons more useful. **Advanced → Learning → Last session details** shows scores. Choose **Avoid** if a mode looks poor or feels delayed despite a good score. **Reset** forgets only that game's learning. If every candidate is excluded, switch to Observe or reset learning.
 
-This is a small native contextual bandit. No model downloads, network calls or GPU inference are required. Per-game tables in `%LOCALAPPDATA%/GlideGameScaler/learn-Game*.ini` separate GPU name, power source, source and desktop sizes, desktop refresh, target, adaptive sizing and Eco Guard. A score rewards meeting the target and penalizes sustained shortfalls and sharp second-to-second drops. It gives no extra credit for exceeding the target. The model updates a running mean with more weight on recent sessions, tries untested modes and uses an uncertainty bonus among close candidates. It stops exploring when a mode scores at least 95/100. A failed Auto run or Eco handoff excludes that candidate for this setup. The selected profile stays unchanged.
+Glide keeps a local table of scores for each game, GPU, power source, window size, desktop resolution, refresh rate, target and guard configuration. It prefers an eligible mode scoring at least 88/100. If the best score falls short, Auto can test untried modes on later activations. Once all eligible modes have scores it picks the highest. The score rewards consistency up to the target. Rate dips, submission gaps of 65 ms or more and waits for a free output slot reduce it. The running average gives recent sessions more weight. A score is a heuristic, not a percentage improvement.
 
-**Measurement limits.** Where available, Glide samples the game's Windows graphics process frame counter about once per second. It may include multiple surfaces or menus, may undercount on some presentation paths, and cannot measure individual frame times, displayed FPS or input lag. It does not count frames produced by Glide. The sampler skips startup and rejects implausible counter deltas. A score requires at least 20 usable intervals, no change of power source and no backend switch. Automatic trials require access to the counter. If unavailable, Glide uses the selected mode. Built-in benchmark runs bypass learning. Use PresentMon for frame-time analysis.
+Auto can switch once during an activation between Eco, Windows and Fast Sharp. After at least 20 usable intervals, a poor trial can yield to a previously measured mode scoring at least 12 points higher. Windows scaling with a missing counter can yield to a capture mode after 20 silent intervals. Glide does not introduce Display mode or change monitor timing mid-session. Automatic switches can briefly expose the source window. A failed mode may be excluded. An unmeasurable mode keeps its older scores but yields to measurable options. Choose Observe to retest it or reset its learning.
 
-The last sampled run writes up to 180 intervals to `last-rates.csv` beside the profiles. The file contains no keyboard events, images or game paths. An unsampled run can leave an earlier file in place. Check `ProcessCounterAvailable` in `last-session.txt`. Learning cannot identify game scenes, shader compilation or an in-game preset change. Reset the model after major graphics or driver changes.
+### Reading the counters
+
+Glide samples once per second after warmup. Built-in benchmarks bypass the learner. Each scored phase needs at least 20 usable intervals with stable power. Menus, multiple surfaces, shader compilation and different scenes can skew results.
+
+| Field | Meaning |
+| --- | --- |
+| ProcessFramesPerSecond | Windows per-process frame counter. Missing or non-advancing readings are blank. |
+| CaptureFPS | Submitted source frames per second, excluding discarded captures and generated intermediate frames. Available only in capture modes. |
+| EffectiveFPS | Lower of the two rates when both are available, or the usable rate. Used for scoring. |
+| Source | Indicates which measurement was used. A capture fallback never fills the game counter column. |
+| SubmitGaps65, QueueGaps, SubmitGaps100 | Counts of long submission intervals, queue-related delays and severe gaps. |
+
+These readings cannot establish physical display FPS or input latency. Use PresentMon for frame-time analysis. The game settings, shader cache and driver files remain untouched by the learner.
 
 ## Eco Guard
 
@@ -40,7 +52,9 @@ Eco Guard defaults to on for integrated GPUs. Click **Advanced → Game settings
 
 If Glide waits at least 65 ms for its output queue twice per sample interval while GPU load is at least 95% for three consecutive samples, it releases the capture pool and Direct3D resources and continues with a Windows thumbnail. The same switch occurs after three samples below 768 MiB available RAM or 1 GiB of commit headroom. Samples are about a second apart. The GPU reading may be up to 4.5 seconds old. This can reduce the scaler's resource use. A game that already saturates the GPU may still stutter.
 
-The switch may briefly expose the source window. Windows scaling has different presentation timing and can feel worse for shooting. If that happens, stop with **F8**, turn **Eco Guard** off and restart Eco. Glide only tries the switch once per activation. Starting scaling while the built-in recorder is running keeps the selected mode fixed for comparison.
+With Auto and Eco Guard enabled, Eco and Fast Sharp can also hand off after 30 seconds if a rolling 12-sample window contains at least five queue-related gaps across three or more samples while GPU load is high and delivery is below 96% of target. The new trigger requires a submission interval of at least 65 ms with an incoming gap below 65 ms and a queue wait of at least 20 ms. An isolated loading pause cannot trigger this rule. Known excluded or unmeasurable Windows modes are skipped. Each phase is scored separately after warmup.
+
+The switch may briefly expose the source window. Windows scaling has different presentation timing and can feel worse for shooting. If that happens, stop with **F8**, choose **Observe**, turn **Eco Guard** off and restart Eco. Glide only tries the switch once per activation. Starting scaling while the built-in recorder is running keeps the selected mode fixed for comparison.
 
 ## Modes
 
@@ -90,7 +104,9 @@ Look in `%LOCALAPPDATA%/GlideGameScaler`. Frame diagnostics are available for FS
 
 - **last-session.txt** gives local timestamps, source process ID, frame counts, last status, and an error or exit code if observed. A game exiting after the scaler stops can leave the exit code unobserved. An active status left after an interruption does not establish what crashed.
 - **MinAvailableMiB**, **PeakGameReadMiBps**, **OnBattery** (1 on battery, 0 on AC), **PowerChanges** and **GpuAtLeast95Samples** out of **GpuSamples** summarize pressure even in Display mode. These are periodic system observations. Repeated GPU readings can include the same sample, and the counts cannot identify an individual dropped frame.
-- **last-stalls.csv** holds the most recent 256 events from a session with gaps of 65 ms or more. A session with no such gaps leaves the prior file intact. Match SessionStart to Started before comparing. Glide checkpoints changed diagnostics at most once every 15 seconds and again on stop. A crash can lose the latest entries.
+- **last-stalls.csv** stores gaps of 65 ms or more throughout the session. Glide writes batches roughly every 15 seconds and on stop. A crash can lose recent rows. Check StallLogError for missed writes.
+- **last-rates.csv** contains every sampled interval on normal completion with learning enabled. Check RatesSaved before associating this file with a run. ProcessCounterAvailable only describes the initial API query. ProcessSamples counts advancing readings. Final summary rates average sampled intervals after warmup.
+- **sessions/** retains completed diagnostics by local profile and start time. Auto recovery can produce two folders. Guard handoffs share a folder with separate mode IDs and AfterSwitch fields. These local files contain no screenshots or input events. They accumulate until you remove them.
 - **Fallback** records the handoff reason. **CapturePhaseMs** is the time from session start to handoff, or zero if no switch occurred. Frame counters freeze at handoff. Never divide those counts by total session duration to estimate FPS. Windows mode has no capture timestamps.
 - **EcoWorkingSetMiB** and **EcoGpuLocalMiB** show the last capture sample. Compare with **GlideWorkingSetMiB** and **GlideGpuLocalMiB** for the latest sample. GPU figures are Glide's DXGI segment usage on the primary adapter. Local and nonlocal segments are driver-defined. On integrated graphics these figures can overlap physical RAM. Do not add the counters. A negative value means unavailable.
 - When a benchmark finishes, Glide requests transparent Windows file compression on its own raw frame CSV if it is at least 128 KiB. Unsupported drives keep the original CSV. The normal scaling loop does not scan drives, purge shader caches or delete recordings.
@@ -114,7 +130,7 @@ The report separates game presents from displayed output, lists the worst gaps a
 
 ## Build and test
 
-Use Visual Studio 2022 Build Tools with x64 MSVC and PowerShell. Run `./build.ps1` to fetch pinned Windows SDK NuGet packages and PresentMon 2.6.1 on first build. Run `./test.ps1` on an unlocked desktop for visible output, click-through and shader smoke tests. Display switching is excluded. Use `./test.ps1 -Soak` to exercise repeated capture-pool resizing and deliberate pauses in the test panel. Its diagnostics stay separate under bin/runs/self-test. This tests the scaler and does not measure game performance. Run `./package.ps1` for a portable archive.
+Use Visual Studio 2022 Build Tools with x64 MSVC and PowerShell. Run `./build.ps1` to fetch pinned Windows SDK NuGet packages and PresentMon 2.6.1 on first build. Run `./test.ps1` on an unlocked desktop for visible output, click-through and shader smoke tests. Display switching is excluded. Use `./test.ps1 -Soak` to exercise repeated capture-pool resizing and deliberate pauses in the test panel. This also runs a Windows-to-Eco recovery test with the process counter disabled. Diagnostics stay separate under bin/runs/self-test and bin/runs/rescue-test. This tests the scaler and does not measure game performance. Run `./package.ps1` for a portable archive.
 
 ## Design references
 

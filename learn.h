@@ -17,23 +17,34 @@ struct Training
     struct Row
     {
         unsigned second;
-        double rate;
+        tune::Reading rate;
         int load, free, reads, battery, mode;
+        tune::Pace pace;
     };
-    array<Row, 180> rows{};
-    unsigned written = 0;
+    struct Phase
+    {
+        tune::Score score;
+        unsigned invalid = 0, fallback = 0, silent = 0;
+        double processTotal = 0, captureTotal = 0;
+        unsigned processCount = 0, captureCount = 0;
+    } primary, after;
+    vector<Row> rows;
+    bool switched = false, ratesSaved = false;
+    ULONGLONG transition = 0;
     mutex gate;
     bool enabled = false, closed = false, valid = true, counterReady = false, exhausted = false;
     int base = 0, selected = 0, target = 30, power = -1, policy = 0;
     fs::path file;
     wstring context;
     tune::Bandit bandit;
-    tune::Counter counter;
-    tune::Score score;
+    tune::Counter counter, captureCounter;
     tune::Pressure pressure;
     atomic<bool> light{};
     atomic<int> rateTenths{-1};
-    unsigned invalid = 0;
+    atomic<int> processTenths{-1}, captureTenths{-1};
+    atomic<unsigned> processSamples{};
+    bool allowRescue = false;
+    atomic<int> rescueMode{-1};
     ULONGLONG started = 0;
     LUID luid{};
     UINT sourceId = 0;
@@ -82,19 +93,20 @@ struct Training
         {
             wchar_t buf[64]{};
             GetPrivateProfileStringW(context.c_str(), modeName(i), L"", buf, 64, file.c_str());
-            int n, points, blocked;
-            if (swscanf_s(buf, L"%d,%d,%d", &n, &points, &blocked) == 3 && n >= 0 && n <= 10000 &&
+            int n, points, blocked, missing = 0;
+            if (swscanf_s(buf, L"%d,%d,%d,%d", &n, &points, &blocked, &missing) >= 3 && n >= 0 && n <= 10000 &&
                 points >= 0 && points <= 10000 && (blocked == 0 || blocked == 1))
-                bandit.modes[i] = {n, points / 10000., blocked == 1};
+                bandit.modes[i] = {n, points / 10000., blocked == 1, missing == 1};
         }
     }
 
-    bool saveArm()
+    bool saveArm() { return saveArm(selected); }
+    bool saveArm(int mode)
     {
-        const auto &arm = bandit.modes[selected];
+        const auto &arm = bandit.modes[mode];
         wstring data = to_wstring(arm.runs) + L"," + to_wstring(lround(arm.mean * 10000)) +
-                       (arm.blocked ? L",1" : L",0");
-        return WritePrivateProfileStringW(context.c_str(), modeName(selected), data.c_str(), file.c_str()) != FALSE;
+                       (arm.blocked ? L",1" : L",0") + (arm.noSignal ? L",1" : L",0");
+        return WritePrivateProfileStringW(context.c_str(), modeName(mode), data.c_str(), file.c_str()) != FALSE;
     }
 
     ScaleMode start(HWND game, HANDLE proc, const fs::path &path, int setting, ScaleMode chosen, int fps,
@@ -109,7 +121,7 @@ struct Training
         ULONG unused = 0;
         counterReady = identify(game) && query(proc, unused);
         RECT r{};
-        if (!counterReady || !GetClientRect(game, &r) || r.right <= 0 || r.bottom <= 0)
+        if (!GetClientRect(game, &r) || r.right <= 0 || r.bottom <= 0)
             return chosen;
         // Keep desktop size, power state and source dimensions out of other game contexts.
         uint64_t hash = 14695981039346656037ull;
@@ -125,6 +137,7 @@ struct Training
         enabled = setting && !path.empty();
         if (enabled)
         {
+            rows.reserve(256);
             load();
             if (setting == 2)
                 selected = bandit.choose(base, true);
@@ -139,36 +152,106 @@ struct Training
         return ScaleMode(selected);
     }
 
-    void poll(HANDLE proc, int load, int free, int reads, int battery, bool handoff)
+    bool captures() const { return selected != int(ScaleMode::Display) && selected != int(ScaleMode::Windows); }
+
+    void poll(HANDLE proc, int load, int free, int reads, int battery, bool handoff, unsigned submitted,
+              tune::Pace pace)
     {
-        if (!counterReady)
-            return;
+        if (!enabled) return;
         lock_guard<mutex> lock(gate);
-        if (closed)
-            return;
+        if (closed) return;
         const auto now = GetTickCount64();
-        if (battery != power)
-            valid = false;
-        ULONG value = 0;
-        if (!query(proc, value))
+        if (battery != power) valid = false;
+        if (handoff && !switched)
         {
-            ++invalid;
+            switched = true;
+            transition = now;
             counter = {};
+            pressure = {};
             light = false;
-            rateTenths = -1;
-            return;
         }
-        double rate = counter.read(now, value);
-        if (now - started < 4000)
+        ULONG value = 0;
+        double process = -1;
+        if (counterReady && query(proc, value))
+            process = counter.read(now, value);
+        else
+            counter = {};
+        const bool captureMode = captures() && !handoff;
+        const auto source = captureCounter.read(now, submitted);
+        if (now - (handoff ? transition : started) < 4000)
             return;
-        if (rate < 0)
-            ++invalid;
-        rateTenths = rate < 0 ? -1 : int(lround(rate * 10));
-        rows[written++ % rows.size()] = {unsigned((now - started) / 1000), rate, load, free, reads, battery,
-                                         handoff ? int(ScaleMode::Windows) : selected};
-        score.add(rate, target);
-        if (enabled)
-            light = pressure.update(rate, target, load, free);
+        record(unsigned((now - started) / 1000), process, source, captureMode, load, free, reads,
+               battery, handoff, pace);
+    }
+
+    void record(unsigned second, double process, double source, bool captureMode, int load, int free,
+                int reads, int battery, bool handoff, tune::Pace pace)
+    {
+        auto r = tune::measure(process, source, captureMode);
+        auto &part = handoff ? after : primary;
+        auto &s = part.score;
+        // Do not infer a process FPS from capture, or count a stuck counter
+        // as repeated zero-FPS gameplay. Preserve single real dropouts as dips.
+        if (r.process > 0)
+        {
+            ++processSamples;
+            ++part.processCount;
+            part.processTotal += r.process;
+        }
+        if (r.capture >= 0)
+        {
+            ++part.captureCount;
+            part.captureTotal += r.capture;
+        }
+        part.silent = !captureMode && r.process < 0 ? part.silent + 1 : 0;
+        if (r.fallback) ++part.fallback;
+        if (r.effective < 0)
+        {
+            ++part.invalid;
+            if (!captureMode && process == 0 && s.last > 0)
+                s.add(0, target);
+        }
+        else
+            s.add(r.effective, target, pace);
+        auto tenths = [](double v) { return v < 0 ? -1 : int(lround(v * 10)); };
+        processTenths = tenths(r.process);
+        rateTenths = tenths(r.effective);
+        captureTenths = tenths(r.capture);
+        rows.push_back({second, r, load, free, reads, battery, handoff ? int(ScaleMode::Windows) : selected, pace});
+        light = pressure.update(r.effective, target, load, free);
+        if (allowRescue && valid && !handoff && rescueMode < 0)
+            rescueMode = bandit.rescue(selected, s, part.invalid, part.silent);
+    }
+
+    bool updateArm(int mode, const Phase &part, bool good, bool pressureExit)
+    {
+        auto &arm = bandit.modes[mode];
+        if (!valid) return false;
+        if (!good)
+        {
+            if (policy == 2)
+            {
+                arm.blocked = true;
+                saveArm(mode);
+            }
+            return false;
+        }
+        auto &s = part.score;
+        if (!s.usable() || part.invalid > s.count / 5)
+        {
+            // An unsupported monitor path must not trap Auto in an endless
+            // first trial. Preserve any previous scores and manual exclusions.
+            if (policy == 2 && part.silent >= 20 && part.processCount < 5)
+            {
+                arm.noSignal = true;
+                saveArm(mode);
+            }
+            return false;
+        }
+        arm.observe(pressureExit ? min(.70, s.reward()) : s.reward());
+        if (saveArm(mode)) return true;
+        summary = L"Could not save local learning data.";
+        return false;
     }
 
     void finish(bool good, bool handoff, const fs::path &folder) noexcept
@@ -177,53 +260,53 @@ struct Training
         {
             lock_guard<mutex> lock(gate);
             closed = true;
-            if (!counterReady || folder.empty())
-                return;
-            bool usable = good && valid && !handoff && score.usable() && invalid <= score.count / 5;
-            if (enabled && usable)
+            if (folder.empty() || !enabled) return;
+            // Score the two sides independently. A failed thumbnail does not
+            // invalidate the measurements from the completed capture phase.
+            bool saved = updateArm(selected, primary, good || handoff, handoff);
+            bool savedAfter = handoff && updateArm(int(ScaleMode::Windows), after, good, false);
+            if ((saved || savedAfter) && summary.empty())
             {
-                bandit.modes[selected].observe(score.reward());
-                int best = bandit.choose(base, false);
-                if (saveArm())
+                auto &part = savedAfter ? after : primary;
+                int id = savedAfter ? int(ScaleMode::Windows) : selected;
+                auto &s = part.score;
+                const auto rounded = lround(10 * s.total / s.count);
+                summary = wstring(modeName(id)) + L"  /  " + to_wstring(rounded / 10) + L"." +
+                          to_wstring(rounded % 10) +
+                          ((savedAfter || !captures()) ? L" process FPS" : L" effective FPS");
+                if (part.fallback) summary += L" (capture fallback)";
+                if (policy == 2)
                 {
-                    summary = wstring(modeName(selected)) + L"  /  " +
-                              to_wstring(lround(score.total / score.count)) + L" process frames/s  •  " +
-                              to_wstring(score.dips) + L" rate dips  •  " +
-                              (best < 0 || !bandit.modes[best].runs ? wstring(L"Learning") :
-                               L"Best so far: " + wstring(modeName(best)));
-                    if (policy == 2)
-                    {
-                        int next = bandit.choose(base, true);
-                        if (next >= 0)
-                            summary += L"  •  Next: " + wstring(modeName(next));
-                    }
+                    int next = bandit.choose(base, true);
+                    if (next >= 0) summary += L"  •  Next: " + wstring(modeName(next));
                 }
-                else
-                    summary = L"Could not save local learning data.";
             }
-            else if (enabled && (!good || handoff) && policy == 2)
-            {
-                bandit.modes[selected].blocked = true;
-                saveArm();
-            }
-            else if (enabled && !usable && !handoff)
+            else if (summary.empty())
                 summary = !valid ? L"Power source changed. Run excluded from learning."
-                                 : L"No score yet. Learning needs 20 valid samples after warmup.";
+                        : !processSamples.load() && !primary.fallback && primary.invalid >= 20 ?
+                          L"No reliable frame counter. Auto will prefer a measurable mode."
+                        : L"No score yet. Learning needs 20 valid samples after warmup.";
             const auto tmp = folder / L"last-rates.tmp";
             ofstream log(tmp, ios::trunc);
-            log << "Second,ProcessFramesPerSecond,Gpu3DPercent,AvailableMiB,GameReadMiBps,OnBattery,ModeId\n"
+            log << "Second,ProcessFramesPerSecond,Gpu3DPercent,AvailableMiB,GameReadMiBps,OnBattery,ModeId,"
+                   "CaptureFPS,EffectiveFPS,Source,SubmitGaps65,QueueGaps,SubmitGaps100\n"
                 << fixed << setprecision(2);
-            for (unsigned i = written > rows.size() ? written - unsigned(rows.size()) : 0; i < written; ++i)
+            for (auto &s : rows)
             {
-                auto &s = rows[i % rows.size()];
                 log << s.second << ',';
-                if (s.rate >= 0)
-                    log << s.rate;
-                log << ',' << s.load << ',' << s.free << ',' << s.reads << ',' << s.battery << ',' << s.mode << '\n';
+                if (s.rate.process >= 0) log << s.rate.process;
+                log << ',' << s.load << ',' << s.free << ',' << s.reads << ',' << s.battery << ',' << s.mode << ',';
+                if (s.rate.capture >= 0) log << s.rate.capture;
+                log << ',';
+                if (s.rate.effective >= 0) log << s.rate.effective;
+                log << ',' << (s.rate.fallback ? "capture" : s.rate.process < 0 ? "unavailable" :
+                               s.rate.capture >= 0 ? "min(process|capture)" : "process")
+                    << ',' << s.pace.gaps << ',' << s.pace.queued << ',' << s.pace.severe << '\n';
             }
             log.close();
             if (log)
-                MoveFileExW(tmp.c_str(), (folder / L"last-rates.csv").c_str(), MOVEFILE_REPLACE_EXISTING);
+                ratesSaved = MoveFileExW(tmp.c_str(), (folder / L"last-rates.csv").c_str(),
+                                         MOVEFILE_REPLACE_EXISTING) != FALSE;
         }
         catch (...) {} // Optional diagnostics must never prevent restoration.
     }

@@ -48,6 +48,7 @@ HWND panel, source;
 ULONGLONG armUntil = 0;
 bool shortcut = false;
 bool test = false, soak = false;
+bool testRescue = false;
 bool testGuard = false, ecoGuard = true;
 atomic<bool> switchedToDwm{};
 Ptr<IDXGIAdapter3> telemetryAdapter;
@@ -548,6 +549,7 @@ void mirror(HWND game, HWND out, int W, int H, BoostGuard &boost, StallLog &log,
     int recovery = 0;
     while (!stopNow && IsWindow(game) && !IsIconic(game) && (test || GetForegroundWindow() == game))
     {
+        if (log.training.rescueMode >= 0) break;
         if (!test && log.critical)
         {
             errorText = L"Scaling paused due to critical memory pressure.";
@@ -1013,6 +1015,8 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 }
                 if (!test && GetForegroundWindow() != game)
                     break;
+                if (stalls.training.rescueMode >= 0)
+                    break;
                 if (!test && stalls.critical)
                 {
                     errorText = L"Scaling paused to release memory. Press F8 after memory recovers.";
@@ -1020,7 +1024,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 }
                 if (testGuard && frames >= 12 && GetTickCount64() - stalls.openedTick >= 1700)
                     stalls.requested = EcoPressure::Test;
-                if (eco && stalls.requested != EcoPressure::None)
+                if (stalls.requested != EcoPressure::None)
                     break;
                 boost.updateCursorClip(game, W, H, boostFlag);
 
@@ -1440,7 +1444,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
         }
         // Leave the D3D scope first so the swap chain, capture pool and device
         // are gone before creating the thumbnail. Switch only once per F8 session.
-        if (mode == ScaleMode::Eco && stalls.requested != EcoPressure::None && !stopNow && !stalls.critical &&
+        if (stalls.requested != EcoPressure::None && stalls.training.rescueMode < 0 && !stopNow && !stalls.critical &&
             IsWindow(game) && !IsIconic(game) && (test || GetForegroundWindow() == game))
         {
             DestroyWindow(out);
@@ -1672,7 +1676,7 @@ void refreshGameOpen()
     if (gameOpen) launchUntil = 0;
 }
 
-void begin(HWND g)
+void begin(HWND g, int rescue = -1)
 {
     armUntil = 0;
     KillTimer(panel, 5);
@@ -1694,26 +1698,36 @@ void begin(HWND g)
         auto log = make_shared<StallLog>();
         lastRun = log;
         auto dir = test ? fs::path{} : gameLibrary.file.parent_path();
-        if (soak || testGuard)
+        if (soak || testGuard || testRescue)
         {
-            dir = home / "runs" / (soak ? "self-test" : "guard-test");
+            dir = home / "runs" / (testRescue ? "rescue-test" : soak ? "self-test" : "guard-test");
             fs::create_directories(dir);
         }
         bool benchmark = !!recorder.process;
         bool identified = !test && !pathName.empty() && !_wcsicmp(processPath(g).c_str(), pathName.c_str());
         log->attachGame(g, (identified && learning && !benchmark) || soak);
         auto chosen = scaleMode;
-        if ((identified && learning && !benchmark) || soak)
+        if ((identified && learning && !benchmark) || soak || testRescue)
         {
             try
             {
                 auto path = !dir.empty() && !test ? modelFile(dir, gameLibrary.key()) : fs::path{};
                 // Give the test panel an isolated, fresh model for each run.
-                if (soak)
+                if (soak || testRescue)
+                {
+                    static const auto testStart = GetTickCount64();
                     path = modelFile(dir, L"panel-" + to_wstring(GetCurrentProcessId()) + L"-" +
-                                          to_wstring(GetTickCount64()));
-                chosen = log->training.start(g, log->process.get(), path, learning, scaleMode,
+                                          to_wstring(testStart));
+                }
+                chosen = log->training.start(g, testRescue ? nullptr : log->process.get(), path, learning, scaleMode,
                                              targetFps, adaptive, ecoGuard);
+                auto &training = log->training;
+                training.allowRescue = training.enabled && (!test || testRescue) && rescue < 0 && learning == 2;
+                if (rescue >= 0 && rescue < 6 && training.enabled && !training.bandit.modes[rescue].blocked)
+                {
+                    training.selected = rescue;
+                    chosen = ScaleMode(rescue);
+                }
             }
             catch (...) { log->training.enabled = false; }
         }
@@ -1727,7 +1741,7 @@ void begin(HWND g)
             return;
         }
         // Keep measured runs on the explicitly selected backend.
-        log->open(dir, chosen, adaptive, !test && ecoGuard && !benchmark, telemetryAdapter.get());
+        log->open(dir, chosen, adaptive, !test && ecoGuard && !benchmark && rescue < 0, telemetryAdapter.get());
         monitored.store(log);
         worker = thread(run, g, chosen, adaptive, sceneryBoost, antiShimmer, sharpLevel, targetFps, gameBoost, showHud);
     }
@@ -1797,11 +1811,12 @@ void tuningMenu(HWND w)
         for (int i = 0; i < 6; ++i)
         {
             auto &a = data.bandit.modes[i];
-            if (a.runs || a.blocked)
+            if (a.runs || a.blocked || a.noSignal)
                 body += wstring(modeName(i)) + L"     " + to_wstring(a.runs) + L" runs     " +
-                        to_wstring(lround(100 * a.mean)) + L"/100" + (a.blocked ? L"     Avoid" : L"") + L"\n";
+                        (a.runs ? to_wstring(lround(100 * a.mean)) + L"/100" : L"Unscored") +
+                        (a.blocked ? L"     Avoid" : a.noSignal ? L"     Counter unavailable" : L"") + L"\n";
         }
-        body += L"\nScores reflect process frame rate versus target and sharp rate drops. They do not measure "
+        body += L"\nScores consider process rate, capture throughput when available, dips and output gaps. They do not measure "
                 L"displayed FPS, visual quality or input latency.\n\nLocal samples\n" +
                 (model.parent_path() / L"last-rates.csv").wstring();
         MessageBox(w, body.c_str(), L"Local learning for the last setup", MB_OK | MB_ICONINFORMATION);
@@ -2299,13 +2314,26 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
     case doneMsg:
         worker.join();
         active = false;
+        if (lastRun && lastRun->training.rescueMode >= 0 && !stopNow && !switchedToDwm &&
+            errorText.empty() && !recorder.process && IsWindow(source) && !IsIconic(source) &&
+            (testRescue || (!test && source == GetForegroundWindow() && !pathName.empty() &&
+                            !_wcsicmp(processPath(source).c_str(), pathName.c_str()))))
+        {
+            if (testRescue)
+            {
+                testPixels = testHit = overlayHit = layeredOk = false;
+                testOutput = nullptr;
+            }
+            begin(source, lastRun->training.rescueMode.load());
+            return 0;
+        }
         refreshGameOpen();
         lastChoice = -1;
         if (lastRun && lastRun->training.enabled)
         {
             lastModel = lastRun->training.file;
             lastContext = lastRun->training.context;
-            lastChoice = lastRun->training.selected;
+            lastChoice = switchedToDwm ? int(ScaleMode::Windows) : lastRun->training.selected;
         }
         if (!errorText.empty())
         {
@@ -2313,7 +2341,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             statusLine = errorText;
         }
         else if (switchedToDwm)
-            statusLine = L"Eco switched to Windows under pressure. Mixed session excluded from learning.";
+            statusLine = L"Switched to Windows. " + (lastRun ? lastRun->training.summary : wstring{});
         else if (lastRun && !lastRun->training.summary.empty())
             statusLine = lastRun->training.summary;
         else if (!test && learning && lastRun && lastRun->training.policy && !lastRun->training.counterReady)
@@ -2363,7 +2391,9 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
                 test && (!testPixels || !testHit || !overlayHit || !layeredOk || panelSawOverlay ||
                          (scaleMode == ScaleMode::Windows ? widthNow < 1 : (needFrames && frames < 5)) ||
                          (needFlow && mixed < 1) || (testGuard && !switchedToDwm) ||
-                         (soak && (resizeCount < 8 || frames < 100)) || !errorText.empty());
+                         (soak && (resizeCount < 8 || frames < 100)) ||
+                         (testRescue && (frames < 100 || statusLine.find(L"capture fallback") == wstring::npos)) ||
+                         !errorText.empty());
             PostQuitMessage(fail ? 1 : 0);
         }
         return 0;
@@ -2413,13 +2443,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
         return result;
     }
     soak = argStr == L"--test-soak";
+    testRescue = argStr == L"--test-rescue";
     testGuard = argStr == L"--test-guard";
     if (argStr == L"--test-eco" || soak || testGuard)
     {
         scaleMode = ScaleMode::Eco;
         test = true;
     }
-    else if (argStr == L"--test-dwm")
+    else if (argStr == L"--test-dwm" || testRescue)
     {
         scaleMode = ScaleMode::Windows;
         test = true;
@@ -2537,8 +2568,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     if (test)
     {
         SetTimer(panel, 2, 40, nullptr);
-        SetTimer(panel, 3, soak ? 35000 : testGuard ? 5500 : 2500, nullptr);
-        SetTimer(panel, 7, soak ? 40000 : 10000, nullptr);
+        SetTimer(panel, 3, testRescue ? 56000 : soak ? 35000 : testGuard ? 5500 : 2500, nullptr);
+        SetTimer(panel, 7, testRescue ? 62000 : soak ? 40000 : 10000, nullptr);
         if (soak)
             SetTimer(panel, 8, 1200, nullptr);
         SetTimer(panel, 4, 400, nullptr);

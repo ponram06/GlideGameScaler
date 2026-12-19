@@ -4,8 +4,24 @@
 // load, a busy GPU alone, or an old GPU reading must not change modes.
 struct EcoPressure
 {
-    enum Reason { None, LowMemory, Backlog, Test };
+    enum Reason { None, LowMemory, Backlog, Test, Recurring };
     unsigned low = 0, blocked = 0;
+    unsigned window[12]{}, index = 0, filled = 0;
+    // Detect recurring output-side gaps under pressure even when every
+    // individual wait is below the emergency 65 ms threshold.
+    constexpr bool recurring(unsigned queued, int load, unsigned long long age, bool slow)
+    {
+        window[index] = load >= 95 && age <= 4500 && slow ? queued : 0;
+        index = (index + 1) % 12;
+        if (filled < 12) ++filled;
+        unsigned total = 0, affected = 0;
+        for (auto n : window)
+        {
+            total += n;
+            affected += n > 0;
+        }
+        return filled == 12 && total >= 5 && affected >= 3 && slow && load >= 95 && age <= 4500;
+    }
     constexpr Reason update(int available, int commit, int gpuLoad, unsigned long long gpuAge, unsigned waits)
     {
         bool tight = (available >= 0 && available < 768) || (commit >= 0 && commit < 1024);
@@ -18,7 +34,8 @@ struct EcoPressure
     }
     static const char *name(Reason r)
     {
-        return r == LowMemory ? "low memory" : r == Backlog ? "output queue" : r == Test ? "test" : "none";
+        return r == LowMemory ? "low memory" : r == Backlog ? "output queue" : r == Test ? "test" :
+               r == Recurring ? "recurring output gaps" : "none";
     }
 };
 

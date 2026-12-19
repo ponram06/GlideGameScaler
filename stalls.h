@@ -15,9 +15,13 @@ struct StallLog
         int gpuPercent, cpuPercent, freeMB, dropped;
         int commitMB, readMBps, workingMB, gpuAgeMs;
     };
-    std::array<Gap, 256> ring{};
+    vector<Gap> pending;
+    tune::Pace pace;
+    fs::path archive;
+    bool logError = false;
+    unsigned logged = 0;
     mutex events, writer;
-    unsigned count = 0, written = 0;
+    unsigned count = 0;
     double start = 0, lastCapture = 0, lastSubmit = 0, queueWait = 0, presentTime = 0;
     int lastSkipped = 0;
     fs::path directory;
@@ -31,6 +35,8 @@ struct StallLog
     atomic<bool> critical{};
     EcoPressure pressure;
     bool guard = false;
+    int windowsRuns = 0;
+    double windowsMean = 0;
     atomic<unsigned> longWaits{};
     atomic<EcoPressure::Reason> requested{EcoPressure::None};
     atomic<ULONGLONG> captureMs{};
@@ -56,10 +62,23 @@ struct StallLog
     {
         GetLocalTime(&opened);
         openedTick = GetTickCount64();
-        guard = protect && selected == ScaleMode::Eco;
+        const auto &windows = training.bandit.modes[int(ScaleMode::Windows)];
+        windowsRuns = windows.runs;
+        windowsMean = windows.mean;
+        guard = protect && !windows.blocked && !windows.noSignal &&
+                (selected == ScaleMode::Eco || (training.policy == 2 && selected == ScaleMode::FastSharp));
         if (gpuAdapter)
             adapter.copy_from(gpuAdapter);
         directory = dir;
+        pending.reserve(512);
+        if (!dir.empty())
+        {
+            wchar_t name[96]{};
+            swprintf_s(name, L"%04u%02u%02u-%02u%02u%02u-%03u-%lu", unsigned(opened.wYear),
+                       unsigned(opened.wMonth), unsigned(opened.wDay), unsigned(opened.wHour),
+                       unsigned(opened.wMinute), unsigned(opened.wSecond), unsigned(opened.wMilliseconds), pid);
+            archive = dir / L"sessions" / (training.enabled ? training.file.stem() : fs::path(L"manual")) / name;
+        }
         mode = selected;
         slowGpuPoll = mode == ScaleMode::Eco && !resize;
     }
@@ -118,7 +137,14 @@ struct StallLog
             if (gpu >= 95)
                 ++saturated;
         }
-        training.poll(process.get(), gpu.load(), physical, readRate.load(), onBattery.load(), captureMs.load() != 0);
+        tune::Pace interval;
+        {
+            lock_guard<mutex> lock(events);
+            interval = pace;
+            pace = {};
+        }
+        training.poll(process.get(), gpu.load(), physical, readRate.load(), onBattery.load(),
+                      captureMs.load() != 0, unsigned(frames.load()), interval);
         const bool danger = (physical >= 0 && physical < 320) || (commit >= 0 && commit < 512);
         pressureSeconds = danger ? pressureSeconds + 1 : 0;
         if (pressureSeconds >= 3)
@@ -127,6 +153,12 @@ struct StallLog
         {
             auto age = now - lastGpuSample.load();
             auto reason = pressure.update(physical, commit, gpu.load(), age, longWaits.exchange(0));
+            const int rate = training.rateTenths.load();
+            const bool slow = rate > 0 && rate < training.target * 9.6;
+            if (reason == EcoPressure::None && training.policy == 2 && now - openedTick >= 5000 &&
+                pressure.recurring(interval.queued, gpu.load(), age, slow) && now - openedTick >= 30000 &&
+                (!windowsRuns || windowsMean > double(rate) / (10 * training.target)))
+                reason = EcoPressure::Recurring;
             if (reason != EcoPressure::None)
                 requested = reason;
         }
@@ -147,20 +179,12 @@ struct StallLog
             const auto sampled = lastGpuSample.load();
             int age = sampled ? int(GetTickCount64() - sampled) : -1;
             lock_guard<mutex> lock(events);
-            ring[count++ % ring.size()] = {time,
-                                           now - start,
-                                           incoming,
-                                           gap,
-                                           queueWait,
-                                           presentTime,
-                                           gpu.load(),
-                                           cpu.load(),
-                                           availableMB.load(),
-                                           discarded - lastSkipped,
-                                           commitHeadroom.load(),
-                                           readRate.load(),
-                                           workingSet.load(),
-                                           age};
+            pace.observe(incoming, gap, queueWait);
+            ++count;
+            if (!directory.empty() && pending.size() < 4096)
+                pending.push_back({time, now - start, incoming, gap, queueWait, presentTime, gpu.load(),
+                                   cpu.load(), availableMB.load(), discarded - lastSkipped, commitHeadroom.load(),
+                                   readRate.load(), workingSet.load(), age});
         }
         lastSubmit = now;
         lastCapture = capture;
@@ -189,24 +213,22 @@ struct StallLog
             if (reason)
                 finished = true;
             unsigned total;
-            decltype(ring) snapshot;
+            vector<Gap> snapshot;
+            snapshot.reserve(512);
             {
                 lock_guard<mutex> lock(events);
                 total = count;
-                if (total != written)
-                    snapshot = ring;
+                pending.swap(snapshot);
             }
-            if (total != written)
+            if (!lastWrite || !snapshot.empty())
             {
-                const auto tmp = directory / L"last-stalls.tmp";
-                ofstream log(tmp, ios::trunc);
-                log << "ModeId,ElapsedMs,CaptureGapMs,SubmitGapMs,QueueWaitMs,PresentCallMs,Gpu3DPercent,CpuPercent,"
+                ofstream log(directory / L"last-stalls.csv", lastWrite ? ios::app : ios::trunc);
+                if (!lastWrite) log << "ModeId,ElapsedMs,CaptureGapMs,SubmitGapMs,QueueWaitMs,PresentCallMs,Gpu3DPercent,CpuPercent,"
                        "AvailableMB,StaleDiscarded,CommitHeadroomMB,GameReadMBps,GameWorkingSetMB,GpuSampleAgeMs,"
                        "LocalTime,SessionStart\n";
                 log << fixed << setprecision(2);
-                for (unsigned i = total > snapshot.size() ? total - unsigned(snapshot.size()) : 0; i < total; ++i)
+                for (const auto &s : snapshot)
                 {
-                    const auto &s = snapshot[i % snapshot.size()];
                     log << int(mode) << ',' << s.elapsed << ',' << s.capture << ',' << s.worker << ',' << s.queue << ','
                         << s.present << ',' << s.gpuPercent << ',' << s.cpuPercent << ',' << s.freeMB << ','
                         << s.dropped << ',' << s.commitMB << ',' << s.readMBps << ',' << s.workingMB << ','
@@ -217,9 +239,8 @@ struct StallLog
                     log << '\n';
                 }
                 log.close();
-                if (log &&
-                    MoveFileExW(tmp.c_str(), (directory / L"last-stalls.csv").c_str(), MOVEFILE_REPLACE_EXISTING))
-                    written = total;
+                if (!log) logError = true;
+                else logged += unsigned(snapshot.size());
             }
             SYSTEMTIME now{};
             GetLocalTime(&now);
@@ -236,7 +257,12 @@ struct StallLog
                    << "\nOnBattery=" << onBattery.load() << "\nPowerChanges=" << powerChanges.load()
                    << "\nGpuSamples=" << samples.load() << "\nGpuAtLeast95Samples=" << saturated.load()
                    << "\nProcessCounterAvailable=" << int(training.counterReady)
-                   << "\nLastProcessRateTenths=" << training.rateTenths.load()
+                   << "\nProcessSamples=" << training.processSamples.load()
+                   << "\nLastProcessRateTenths=" << training.processTenths.load()
+                   << "\nLastCaptureRateTenths=" << training.captureTenths.load()
+                   << "\nLastEffectiveRateTenths=" << training.rateTenths.load()
+                   << "\nStallLogError=" << int(logError || logged != total)
+                   << "\nSessionDurationMs=" << (tick - openedTick)
                    << "\nGlideWorkingSetMiB=" << glideResident.load()
                    << "\nGlideGpuLocalMiB=" << glideLocal.load() << "\nGlideGpuNonLocalMiB=" << glideShared.load()
                    << "\nEcoWorkingSetMiB=" << captureResident.load()
@@ -244,6 +270,24 @@ struct StallLog
                    << "\nFallback=" << (captureMs.load() ? EcoPressure::name(requested.load()) : "none")
                    << "\nCapturePhaseMs=" << captureMs.load()
                    << "\nEnd=" << (reason ? reason : "active");
+            if (reason && training.enabled)
+            {
+                auto writePhase = [&](const char *prefix, const Training::Phase &p) {
+                    status << fixed << setprecision(2)
+                           << '\n' << prefix << "CaptureFallbackSamples=" << p.fallback
+                           << '\n' << prefix << "SubmitGaps65=" << p.score.gaps
+                           << '\n' << prefix << "QueueGaps=" << p.score.queued;
+                    if (p.processCount)
+                        status << '\n' << prefix << "ProcessFPS=" << p.processTotal / p.processCount;
+                    if (p.captureCount)
+                        status << '\n' << prefix << "CaptureFPS=" << p.captureTotal / p.captureCount;
+                    if (p.score.count)
+                        status << '\n' << prefix << "EffectiveFPS=" << p.score.total / p.score.count;
+                };
+                writePhase("", training.primary);
+                if (captureMs) writePhase("AfterSwitch", training.after);
+                status << "\nRatesSaved=" << int(training.ratesSaved);
+            }
             if (FAILED(failure))
                 status << "\nHRESULT=0x" << hex << DWORD(failure) << dec;
             DWORD code = 0;
@@ -256,6 +300,16 @@ struct StallLog
             status.close();
             if (status)
                 MoveFileExW(tmp.c_str(), (directory / L"last-session.txt").c_str(), MOVEFILE_REPLACE_EXISTING);
+            if (reason)
+            {
+                error_code ec;
+                if (fs::create_directories(archive, ec))
+                    for (const auto *name : {L"last-session.txt", L"last-stalls.csv", L"last-rates.csv"})
+                    {
+                        if (wcscmp(name, L"last-rates.csv") == 0 && !training.ratesSaved) continue;
+                        fs::copy_file(directory / name, archive / name, ec);
+                    }
+            }
             lastWrite = tick;
         }
         catch (...)

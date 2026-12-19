@@ -75,7 +75,7 @@ inline int testLearning(const fs::path &dir)
     t.base = t.selected = 5;
     t.context = L"fixture-AC";
     t.file = modelFile(dir, L"first");
-    t.score = steady;
+    t.primary.score = steady;
     t.finish(true, false, dir);
     Training copy;
     copy.context = t.context;
@@ -88,7 +88,7 @@ inline int testLearning(const fs::path &dir)
     trial.base = trial.selected = 3;
     trial.context = t.context;
     trial.file = modelFile(dir, L"auto");
-    trial.score = uneven;
+    trial.primary.score = uneven;
     trial.finish(true, false, dir);
     VERIFY(trial.summary.find(L"Next: Eco") != wstring::npos);
     Training replay;
@@ -106,9 +106,9 @@ inline int testLearning(const fs::path &dir)
     other.load();
     VERIFY(!other.bandit.modes[5].runs);
     other.counterReady = other.enabled = true;
-    other.score = steady;
+    other.primary.score = steady;
     other.finish(true, true, dir);
-    VERIFY(!fs::exists(other.file));
+    VERIFY(fs::exists(other.file));
     Training failed;
     failed.context = t.context;
     failed.file = other.file;
@@ -119,6 +119,81 @@ inline int testLearning(const fs::path &dir)
     failed.finish(false, false, dir);
     other.load();
     VERIFY(other.bandit.modes[4].blocked && !other.bandit.modes[4].runs);
+    VERIFY(measure(0, 25, true).fallback && measure(0, 25, true).process < 0);
+    VERIFY(measure(-1, 26, true).effective == 26);
+    VERIFY(measure(58, 27, true).effective == 27);
+    VERIFY(measure(23, 29, true).effective == 23);
+    VERIFY(measure(0, 27, false).effective < 0);
+    VERIFY(measure(59, 0, true).effective == 0);
+    Pace stall, upstream;
+    stall.observe(41.7, 69.5, 52);
+    upstream.observe(111, 111, 0);
+    VERIFY(stall.gaps == 1 && stall.queued == 1 && !upstream.queued && upstream.severe == 1);
+    EcoPressure recurring, isolated;
+    for (int i = 0; i < 11; ++i)
+    {
+        VERIFY(!recurring.recurring(i%2, 99, 1500, true));
+        VERIFY(!isolated.recurring(i == 2 ? 10 : 0, 100, 120, true));
+    }
+    VERIFY(recurring.recurring(0, 99, 100, true));
+    VERIFY(!isolated.recurring(0, 100, 120, true));
+    VERIFY(!recurring.recurring(1, 99, 5000, true));
+    Bandit live;
+    live.modes[5].observe(.94);
+    VERIFY(live.rescue(4, uneven, 0, 0) == 5);
+    VERIFY(live.rescue(4, steady, 0, 0) == -1);
+    VERIFY(live.rescue(3, uneven, 0, 0) == -1);
+    VERIFY(live.rescue(4, {}, 19, 19) == -1);
+    VERIFY(live.rescue(4, {}, 20, 20) == 5);
+    live.modes[5].blocked = true;
+    VERIFY(live.rescue(4, uneven, 0, 0) == -1);
+    Training fall;
+    fall.file = modelFile(dir, L"fallback");
+    fall.context = t.context;
+    fall.enabled = true;
+    fall.policy = 2;
+    fall.base = 3;
+    fall.selected = 5;
+    VERIFY(WritePrivateProfileStringW(fall.context.c_str(), L"Display", L"1,8945,0", fall.file.c_str()));
+    fall.load();
+    VERIFY(fall.bandit.choose(3, true) == 3);
+    for (int i = 0; i < 300; ++i)
+        fall.record(i, 0, 30, true, 100, 2200, 4, 0, false, stall);
+    VERIFY(fall.primary.fallback == 300 && !fall.processSamples && fall.rows.size() == 300);
+    VERIFY(fall.primary.score.reward() < steady.reward());
+    for (int i = 300; i < 330; ++i)
+        fall.record(i, 26, 0, false, 80, 2200, 4, 0, true, {});
+    fall.finish(true, true, dir);
+    VERIFY(fall.ratesSaved && fall.after.score.count == 30);
+    Training resume;
+    resume.file = fall.file;
+    resume.context = fall.context;
+    resume.load();
+    VERIFY(resume.bandit.modes[4].runs == 1 && resume.bandit.modes[5].runs == 1);
+    VERIFY(resume.bandit.choose(3, true) == 3);
+    resume.enabled = true;
+    resume.policy = 2;
+    resume.base = resume.selected = 4;
+    for (int i = 0; i < 25; ++i)
+        resume.record(i, 0, 0, false, 100, 2200, 4, 0, false, {});
+    resume.finish(true, false, dir);
+    resume.load();
+    VERIFY(resume.bandit.modes[4].noSignal && resume.bandit.choose(4, true) != 4);
+    // Check rollover using only private fixture data.
+    StallLog history;
+    history.open(dir, ScaleMode::Eco, false, false, nullptr);
+    for (int i = 1; i <= 601; ++i)
+    {
+        history.submitted(i*80., i*80., 0);
+        if (i == 301) history.checkpoint();
+    }
+    history.checkpoint("stopped");
+    VERIFY(history.logged == 600 && !history.logError);
+    ifstream log(history.archive / "last-stalls.csv");
+    string row;
+    int records = 0;
+    while (getline(log, row)) ++records;
+    VERIFY(records == 601);
 #undef VERIFY
     return 0;
 }

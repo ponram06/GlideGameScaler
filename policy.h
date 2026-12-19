@@ -6,8 +6,8 @@
 
 namespace tune
 {
-// The input is a process-wide Windows counter, never a count of Glide's
-// generated frames. Reject resets, implausible deltas and delayed polls.
+// Keep independent snapshots for game presents and successfully submitted
+// source frames. Neither counter includes Glide-generated intermediates.
 struct Counter
 {
     uint64_t tick = 0;
@@ -23,11 +23,48 @@ struct Counter
     }
 };
 
+struct Pace
+{
+    unsigned gaps = 0, queued = 0, severe = 0;
+    void observe(double incoming, double submit, double wait)
+    {
+        // One event per source frame. Do not blame upstream stalls on the queue.
+        gaps += submit >= 65;
+        queued += submit >= 65 && incoming < 65 && wait >= 20;
+        severe += submit >= 100;
+    }
+    double penalty() const
+    {
+        return std::min(.50, .10 * gaps + .07 * queued + .15 * severe);
+    }
+};
+
+struct Reading
+{
+    double process, capture, effective;
+    bool fallback;
+};
+
+inline Reading measure(double process, double capture, bool capturing)
+{
+    // A non-advancing process counter is not evidence of zero game FPS.
+    // Capture throughput limits what the scaler can deliver even if the
+    // process counter includes additional swap chains.
+    if (!(process > 0 && process <= 1000)) process = -1;
+    if (!capturing || !(capture >= 0 && capture <= 1000)) capture = -1;
+    bool fallback = process < 0 && capture > 0;
+    double rate = process;
+    if (capturing && capture >= 0)
+        rate = process < 0 ? capture : std::min(process, capture);
+    return {process, capture, rate, fallback};
+}
+
 struct Score
 {
     unsigned count = 0, dips = 0, idle = 0, zeroStreak = 0;
+    unsigned gaps = 0, queued = 0;
     double total = 0, utility = 0, last = -1;
-    void add(double rate, int target)
+    void add(double rate, int target, Pace pace = {})
     {
         if (rate < 0 || rate > 1000 || !std::isfinite(rate))
             return;
@@ -41,8 +78,10 @@ struct Score
         double fraction = std::min(1.0, rate / target);
         const bool dip = last > 0 && rate < 0.65 * std::min(last, double(target));
         dips += dip;
-        // Reward reaching the target consistently. No bonus for menu FPS.
-        utility += std::max(0.0, fraction - (dip ? 0.35 : 0.0) - (fraction < 0.8 ? 0.12 : 0.0));
+        gaps += pace.gaps;
+        queued += pace.queued;
+        utility += std::max(0.0, fraction - (dip ? 0.35 : 0.0) - (fraction < 0.8 ? 0.12 : 0.0)
+                                  - pace.penalty());
         total += rate;
         ++count;
         last = rate;
@@ -56,11 +95,13 @@ struct Arm
     int runs = 0;
     double mean = 0;
     bool blocked = false;
+    bool noSignal = false;
     void observe(double reward)
     {
         if (!std::isfinite(reward) || reward < 0 || reward > 1)
             return;
         runs = std::min(runs + 1, 10000);
+        noSignal = false;
         mean += (reward - mean) / std::min(runs, 6);
     }
 };
@@ -72,9 +113,9 @@ struct Bandit
     std::array<Arm, 6> modes{};
     int choose(int base, bool explore) const
     {
-        if (!modes[base].runs && !modes[base].blocked)
+        if (!modes[base].runs && !modes[base].blocked && !modes[base].noSignal)
             return base;
-        int best = -1, untried = -1, total = 0;
+        int best = -1, untried = -1, unmeasured = -1;
         // 0 FSR, 1 Fast Sharp, 2 Flow, 3 Display, 4 Windows, 5 Eco.
         // Only the user can introduce a mode switch or frame generation.
         std::array<bool, 6> visited{};
@@ -84,6 +125,11 @@ struct Bandit
             if (a.blocked || visited[i])
                 continue;
             visited[i] = true;
+            if (a.noSignal)
+            {
+                if (unmeasured < 0) unmeasured = i;
+                continue;
+            }
             if (!a.runs)
             {
                 if (untried < 0)
@@ -92,22 +138,32 @@ struct Bandit
             }
             if (best < 0 || a.mean > modes[best].mean)
                 best = i;
-            total += a.runs;
         }
         if (best < 0)
-            return untried;
-        if (!explore || modes[best].mean >= 0.95)
+            return untried >= 0 ? untried : unmeasured;
+        // Keep a good measured mode. Try an alternative only when needed.
+        // Never repeatedly explore lower-scoring modes in a long-running profile.
+        if (!explore || modes[best].mean >= 0.88)
             return best;
-        if (untried >= 0)
-            return untried;
-        auto upper = [&](int i) {
-            const auto &a = modes[i];
-            return a.mean + 0.12 * std::sqrt(std::log(1.0 + total) / a.runs);
-        };
-        const double floor = modes[best].mean - 0.12;
+        return untried >= 0 ? untried : best;
+    }
+
+    // One opportunity to abandon a persistently poor trial. Only switch
+    // between windowed backends. Never change monitor timing mid-game.
+    int rescue(int current, const Score &score, unsigned invalid, unsigned silent) const
+    {
+        if (current != 1 && current != 4 && current != 5) return -1;
+        const bool blind = current == 4 && score.count < 6 && silent >= 20;
+        if (!blind && (!score.usable() || invalid > score.count / 5 || score.reward() >= .88))
+            return -1;
+        int best = -1;
         for (int i : {5, 4, 1})
-            if (!modes[i].blocked && modes[i].runs && modes[i].mean >= floor && upper(i) > upper(best))
-                best = i;
+        {
+            const auto &a = modes[i];
+            if (i == current || a.blocked || a.noSignal) continue;
+            if (!blind && (!a.runs || a.mean < score.reward() + .12)) continue;
+            if (best < 0 || a.mean > modes[best].mean) best = i;
+        }
         return best;
     }
 };
