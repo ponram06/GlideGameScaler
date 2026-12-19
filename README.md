@@ -4,18 +4,21 @@ Glide is a native Windows 11 x64 scaler for smaller, windowed SDR games. It runs
 
 ## Play
 
-1. Open `bin/Glide.exe` as a normal user. Select a running game, choose an EXE or folder, or drop it onto the panel. For a launcher, pick the actual game window once it opens.
-2. Click **Auto Tune** for a hardware preset. Existing per-game choices take precedence at startup. On an integrated GPU start with **Eco**. For Uncharted 4 try Windowed 1280×720, 16:9, 70% render scale (896×504), Low graphics, FSR 2 and V-Sync off. Let shaders finish. If detail is poor, compare 80% in the same scene. That raises the pixel count by about 31%.
-3. Focus the game and press **F8** once. Press it again or switch apps to stop. **Start scaling** gives you 30 seconds to focus the selected game. Auto-Watch starts when your chosen game stays in front. F8 stops Auto-Watch until you switch away. Turn scaling off to interact with menus if the cursor is misaligned.
-4. Settings and recent paths stay in `%LOCALAPPDATA%/GlideGameScaler/profiles.ini`. Switching modes does not edit the game's configuration.
+1. Open `bin/Glide.exe`. If your game is already running in a window, switch to it and press **F8**. Press **F8** again to stop.
+2. To open a different game, click **Choose game** or **Change game**. Select a running window, an EXE or a folder. You can also drop the EXE or folder onto Glide.
+3. Click **Launch game**, then press **F8** in the game. If Glide already sees the game window, **Start scaling** gives you 30 seconds to switch back to it. Use **Cancel start** or Escape to cancel.
+
+**Advanced** contains scaling modes, learning, target FPS, game settings, Auto Tune, benchmarks and the tray shortcut. Select a game to see its settings. Use Tab and Shift+Tab to move between controls, then Enter or Space to activate one. Settings and recent paths stay in `%LOCALAPPDATA%/GlideGameScaler/profiles.ini`.
+
+For Uncharted 4, try 1280×720 windowed, 16:9 and Low graphics. Let shaders finish. Compare 80% render scale for detail with 70% for speed. Try V-Sync if the image tears. Turn scaling off for menus if the cursor is misaligned.
 
 A lower internal resolution reduces rendering work. External scaling also consumes resources and cannot guarantee an FPS target. Software cannot reconstruct missing detail perfectly. Compare the same checkpoint at the same settings with scaling off before judging changes.
 
 ## Offline learning
 
-Press **F8** in a windowed game. Glide looks up the foreground executable and loads its profile, even if you launched the game from a different store. Pick the actual game process through **Running** if a launcher starts another EXE. The generic tuner leaves game files and shader caches alone.
+Press **F8** in a windowed game. Glide looks up the foreground executable and loads its profile, even if you launched the game from a different store. Pick the actual game process through **Change game → Running games** if a launcher starts another EXE. The generic tuner leaves game files and shader caches alone.
 
-Use the **Learning** menu beside Adaptive window size.
+Select a game, then open **Advanced → Learning**.
 
 | Setting | Behavior |
 | --- | --- |
@@ -33,7 +36,7 @@ The last sampled run writes up to 180 intervals to `last-rates.csv` beside the p
 
 ## Eco Guard
 
-Eco Guard defaults to on for integrated GPUs. Click **Eco Guard** in Eco mode to save a different preference per game. Glide releases its panel, font and image resources when scaling starts.
+Eco Guard defaults to on for integrated GPUs. Click **Advanced → Game settings → Eco Guard** in Eco mode to save a different preference per game. Glide releases its panel, font and image resources when scaling starts.
 
 If Glide waits at least 65 ms for its output queue twice per sample interval while GPU load is at least 95% for three consecutive samples, it releases the capture pool and Direct3D resources and continues with a Windows thumbnail. The same switch occurs after three samples below 768 MiB available RAM or 1 GiB of commit headroom. Samples are about a second apart. The GPU reading may be up to 4.5 seconds old. This can reduce the scaler's resource use. A game that already saturates the GPU may still stutter.
 
@@ -100,7 +103,7 @@ Look in `%LOCALAPPDATA%/GlideGameScaler`. Frame diagnostics are available for FS
 
 ## Benchmark
 
-Select the running game and choose **Test game only** or **Test scaling**. Only the pinned Intel PresentMon recorder requests elevation, in `bin/Record.ps1`. Approve the prompt, return to gameplay within 18 seconds, then play for 45 seconds. For the scaled run ensure scaling is active after returning. Use the same route, settings, power source and actions. **Results** opens `bin/runs/index.html`. Per-run CSVs stay local.
+Select the running game, open **Advanced → Benchmark** and choose **Test game only** or **Test scaling**. Only the pinned Intel PresentMon recorder requests elevation, in `bin/Record.ps1`. Approve the prompt, return to gameplay within 18 seconds, then play for 45 seconds. For the scaled run ensure scaling is active after returning. Use the same route, settings, power source and actions. **Results** opens `bin/runs/index.html`. Per-run CSVs stay local.
 
 ~~~powershell
 .\bin\Record.ps1 -Run check -Game u4.exe -Mode Control

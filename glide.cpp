@@ -60,7 +60,7 @@ bool panelSawOverlay = false;
 HWND baselineHit{};
 
 wstring gpuName = L"Graphics Adapter", pathName;
-wstring statusLine = L"Ready   /   Focus any windowed game and press F8.";
+wstring statusLine;
 fs::path home;
 
 atomic<int> gpu{-1}, frames{}, mixed{}, widthNow{}, heightNow{}, outWidthNow{}, outHeightNow{}, skipped{};
@@ -72,15 +72,12 @@ atomic<ULONGLONG> lastGpuSample{};
 int cpuCores = 0;
 bool active = false, integrated = false;
 
-static constexpr int kHistCap = 60;
-mutex histMutex;
-vector<int> cpuHist, gpuHist;
 thread telemetryThread;
 atomic<bool> telemetryStop{};
 HICON gameIcon = nullptr;
 HICON appIcon = nullptr;
 bool inTray = false;
-int hoverId = 0;
+int hoverId = 0, pressedId = 0;
 bool trackingMouse = false;
 bool manualPauseUntilSwitch = false;
 int autoWatchStreak = 0;
@@ -242,21 +239,6 @@ void sample(bool updateGpu = true)
 
     gpu = busiest;
     lastGpuSample = GetTickCount64();
-    {
-        lock_guard<mutex> lk(histMutex);
-        if (cpu >= 0)
-        {
-            cpuHist.push_back(cpu);
-            if (cpuHist.size() > kHistCap)
-                cpuHist.erase(cpuHist.begin());
-        }
-        if (gpu >= 0)
-        {
-            gpuHist.push_back(gpu.load());
-            if (gpuHist.size() > kHistCap)
-                gpuHist.erase(gpuHist.begin());
-        }
-    }
 }
 
 void telemetryLoop()
@@ -1511,6 +1493,8 @@ bool isUtilityExe(const wstring &filenameLower)
     return false;
 }
 
+void refreshGameOpen();
+
 void choose(fs::path p)
 {
     error_code ec;
@@ -1563,9 +1547,11 @@ void choose(fs::path p)
     if (!_wcsicmp(p.extension().c_str(), L".exe") && fs::is_regular_file(p, ec))
     {
         gameLibrary.select(p.wstring());
+        launchUntil = 0;
         loadGameIcon(p.wstring());
         manualPauseUntilSwitch = false;
-        statusLine = L"Profile loaded for " + p.filename().wstring() + L". Press F8 in game.";
+        statusLine.clear();
+        refreshGameOpen();
     }
     else
         statusLine = L"Select a Windows executable or a game folder.";
@@ -1664,6 +1650,25 @@ wstring processPath(HWND game)
     if (!p || !QueryFullProcessImageNameW(p.get(), 0, buf, &length))
         return {};
     return wstring(buf, length);
+}
+
+// Only scan while the panel is visible. Match the full image path so
+// different games with identically named launchers cannot share an action.
+void refreshGameOpen()
+{
+    gameOpen = false;
+    if (test || pathName.empty() || active || inTray)
+        return;
+    EnumWindows([](HWND h, LPARAM) -> BOOL {
+        if (h != panel && IsWindowVisible(h) && !GetWindow(h, GW_OWNER) &&
+            !_wcsicmp(processPath(h).c_str(), pathName.c_str()))
+        {
+            gameOpen = true;
+            return FALSE;
+        }
+        return TRUE;
+    }, 0);
+    if (gameOpen) launchUntil = 0;
 }
 
 void begin(HWND g)
@@ -1910,10 +1915,66 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         InvalidateRect(w, nullptr, FALSE);
         return 0;
     }
+    case WM_KEYDOWN:
+        if (active || test || (b & (1LL << 30))) return 0;
+        if (a == VK_TAB)
+        {
+            const int tab[] = {HIT_PRIMARY, HIT_ADVANCED, HIT_PICK};
+            const int count = pathName.empty() ? 2 : 3;
+            int i = 0;
+            while (i < count && tab[i] != focusId) ++i;
+            bool back = GetKeyState(VK_SHIFT) < 0;
+            focusId = tab[i == count ? (back ? count-1 : 0) : (i + (back ? count-1 : 1)) % count];
+            InvalidateRect(w, nullptr, FALSE);
+            return 0;
+        }
+        if (a == VK_ESCAPE && armUntil)
+            return SendMessage(w, WM_COMMAND, HIT_PRIMARY, 0);
+        if ((a == VK_RETURN || a == VK_SPACE) && focusId)
+            return SendMessage(w, WM_COMMAND, focusId, 0);
+        break;
+    case WM_LBUTTONDOWN:
+        if (!active)
+        {
+            focusId = 0;
+            pressedId = hitTest(GET_X_LPARAM(b), GET_Y_LPARAM(b));
+            if (pressedId) SetCapture(w);
+            InvalidateRect(w, nullptr, FALSE);
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        pressedId = 0;
+        return 0;
     case WM_LBUTTONUP: {
         int id = hitTest(GET_X_LPARAM(b), GET_Y_LPARAM(b));
-        if (active || id == HIT_NONE)
-            return 0;
+        bool clicked = id && id == pressedId;
+        if (GetCapture() == w) ReleaseCapture();
+        if (clicked) return SendMessage(w, WM_COMMAND, id, 0);
+        return 0;
+    }
+    case WM_COMMAND: {
+        int id = LOWORD(a);
+        if (active || test || !id) return 0;
+        if (id == HIT_PRIMARY)
+        {
+            if (armUntil) id = HIT_START;
+            else if (pathName.empty()) id = HIT_PICK;
+            else
+            {
+                bool wasOpen = gameOpen;
+                refreshGameOpen();
+                if (wasOpen && !gameOpen)
+                {
+                    statusLine = L"The game window closed. Launch the game again to continue.";
+                    InvalidateRect(w, nullptr, FALSE);
+                    return 0;
+                }
+                id = gameOpen ? HIT_START : HIT_LAUNCH;
+            }
+        }
+        if (id == HIT_PICK) id = pickMenu(w);
+        else if (id == HIT_ADVANCED) id = advancedMenu(w);
+        if (!id || active) return 0;
         if (id == HIT_START)
         {
             manualPauseUntilSwitch = false;
@@ -1931,8 +1992,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             {
                 armUntil = GetTickCount64() + 30000;
                 SetTimer(w, 5, 150, nullptr);
-                statusLine =
-                    L"Switch to " + fs::path(pathName).filename().wstring() + L" within 30s. F8 or Alt+Tab stops.";
+                statusLine.clear();
             }
             InvalidateRect(w, nullptr, FALSE);
             return 0;
@@ -1970,6 +2030,9 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             if (n == 100)
             {
                 gameLibrary.clear();
+                gameOpen = false;
+                focusId = 0;
+                statusLine.clear();
                 loadGameIcon(L"");
             }
             else if (n)
@@ -1983,11 +2046,18 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             browse(true);
             break;
         case HIT_LAUNCH:
+            if (GetTickCount64() < launchUntil)
+                break;
             if (pathName.empty())
                 browse(false);
             else if ((INT_PTR)ShellExecute(w, L"open", pathName.c_str(), nullptr,
                                            fs::path(pathName).parent_path().c_str(), SW_SHOWNORMAL) <= 32)
                 statusLine = L"Launch failed. Open through your launcher, then press F8.";
+            else
+            {
+                launchUntil = GetTickCount64() + 8000;
+                statusLine.clear();
+            }
             break;
         case HIT_SCENERY:
             sceneryBoost = !sceneryBoost;
@@ -2003,8 +2073,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             antiShimmer = !antiShimmer;
             gameLibrary.save();
             break;
-        case HIT_SHARP:
-            sharpLevel = (sharpLevel + 1) % 3;
+        case HIT_SHARP: case HIT_SHARP+1: case HIT_SHARP+2:
+            sharpLevel = id - HIT_SHARP;
             gameLibrary.save();
             break;
         case HIT_BOOST:
@@ -2022,16 +2092,11 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             showHud = !showHud;
             gameLibrary.save();
             break;
-        case HIT_TARGET_FPS: {
-            const int opts[] = {30, 36, 40, 45, 60};
-            int next = 36;
-            for (int i = 0; i < 5; ++i)
-                if (opts[i] == targetFps)
-                    next = opts[(i + 1) % 5];
-            targetFps = next;
+        case HIT_TARGET_FPS: case HIT_TARGET_FPS+1: case HIT_TARGET_FPS+2:
+        case HIT_TARGET_FPS+3: case HIT_TARGET_FPS+4:
+            targetFps = fpsOptions[id - HIT_TARGET_FPS];
             gameLibrary.save();
             break;
-        }
         case HIT_ADAPTIVE:
             adaptive = !adaptive;
             gameLibrary.save();
@@ -2110,7 +2175,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             }
             else
             {
-                RECT rect{0, 0, PANEL_W + ((soakTicks % 4 == 2) ? 140 : 0), PANEL_H};
+                RECT rect{0, 0, TEST_W + ((soakTicks % 4 == 2) ? 140 : 0), TEST_H};
                 AdjustWindowRect(&rect, GetWindowLong(w, GWL_STYLE), FALSE);
                 SetWindowPos(w, nullptr, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
                              SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
@@ -2163,6 +2228,15 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
                     testHit = true;
             }
             return 0;
+        }
+        if (a == 1 && !active && !test && !inTray && !IsIconic(w))
+        {
+            static ULONGLONG nextScan = 0;
+            if (GetTickCount64() >= nextScan)
+            {
+                refreshGameOpen();
+                nextScan = GetTickCount64() + 2000;
+            }
         }
         recorder.poll();
         // Auto-Watch: engage automatically once selected game stays focused for ~1.6s.
@@ -2221,6 +2295,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
     case doneMsg:
         worker.join();
         active = false;
+        refreshGameOpen();
         lastChoice = -1;
         if (lastRun && lastRun->training.enabled)
         {
@@ -2412,7 +2487,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     RegisterClass(&wc);
 
     DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT r{0, 0, PANEL_W, PANEL_H};
+    RECT r{0, 0, test ? TEST_W : PANEL_W, test ? TEST_H : PANEL_H};
     AdjustWindowRect(&r, style, FALSE);
     panel =
         CreateWindowEx(WS_EX_ACCEPTFILES, wc.lpszClassName, L"Glide  /  Intelligent Game Scaler", style, CW_USEDEFAULT,
@@ -2445,6 +2520,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     shortcut = !test && RegisterHotKey(panel, 1, MOD_NOREPEAT, VK_F8);
     if (!test && !shortcut)
         statusLine = L"F8 hotkey busy (close older Glide or use Start scaling).";
+    refreshGameOpen();
     ShowWindow(panel, test ? SW_SHOWNOACTIVATE : SW_SHOW);
     if (test)
         SetWindowPos(panel, HWND_TOPMOST, 150, 40, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);

@@ -4,11 +4,18 @@
 #include <dwrite.h>
 #include <wincodec.h>
 
-constexpr int PANEL_W = 780, PANEL_H = 766;
+constexpr int PANEL_W = 560, PANEL_H = 432;
+constexpr int TEST_W = 780, TEST_H = 766;
+constexpr int fpsOptions[] = {30, 36, 40, 45, 60};
+constexpr const wchar_t *modes[] = {L"FSR 1.0", L"Fast Sharp", L"Motion Flow", L"Display", L"Windows", L"Eco"};
+bool gameOpen = false;
+ULONGLONG launchUntil = 0;
+int focusId = 0;
 
 enum HitId
 {
     HIT_NONE = 0,
+    HIT_PRIMARY = 60, HIT_PICK, HIT_ADVANCED,
     HIT_AUTOTUNE = 1,
     HIT_TRAY = 2,
     HIT_RUNNING = 3,
@@ -19,13 +26,13 @@ enum HitId
     HIT_MODE_BASE = 10, // 10..15
     HIT_SCENERY = 20,
     HIT_SHIMMER = 21,
-    HIT_SHARP = 22,
+    HIT_SHARP = 70,
     HIT_BOOST = 23,
     HIT_AUTOWATCH = 24,
     HIT_HUD = 25,
     HIT_GUARD = 26,
     HIT_LEARN = 27,
-    HIT_TARGET_FPS = 30,
+    HIT_TARGET_FPS = 80,
     HIT_ADAPTIVE = 31,
     HIT_START = 40,
     HIT_BENCH_GAME = 50,
@@ -33,80 +40,87 @@ enum HitId
     HIT_BENCH_RESULTS = 52
 };
 
-struct HitBox
-{
-    int id;
-    RECT rc;
-};
-
-inline const vector<HitBox> &layoutHits()
-{
-    static const vector<HitBox> boxes = [] {
-        vector<HitBox> v;
-        v.push_back({HIT_AUTOTUNE, {504, 18, 628, 50}});
-        v.push_back({HIT_TRAY, {638, 18, 754, 50}});
-
-        v.push_back({HIT_RUNNING, {542, 180, 638, 208}});
-        v.push_back({HIT_RECENT, {648, 180, 738, 208}});
-
-        v.push_back({HIT_EXE, {42, 228, 260, 266}});
-        v.push_back({HIT_FOLDER, {284, 228, 502, 266}});
-        v.push_back({HIT_LAUNCH, {526, 228, 744, 266}});
-
-        for (int i = 0; i < 6; ++i)
-        {
-            int x = 26 + 122 * i;
-            v.push_back({HIT_MODE_BASE + i, {x, 306, x + 117, 356}});
-        }
-
-        // Row 1: Visuals (3 pills)
-        v.push_back({HIT_GUARD, {26, 396, 262, 430}});
-        v.push_back({HIT_SCENERY, {26, 396, 262, 430}});
-        v.push_back({HIT_SHIMMER, {270, 396, 510, 430}});
-        v.push_back({HIT_SHARP, {518, 396, 754, 430}});
-
-        // Row 2: Performance & Automation (3 pills)
-        v.push_back({HIT_BOOST, {26, 438, 262, 472}});
-        v.push_back({HIT_AUTOWATCH, {270, 438, 510, 472}});
-        v.push_back({HIT_HUD, {518, 438, 754, 472}});
-
-        // Row 3: Adaptive Resolution
-        v.push_back({HIT_LEARN, {26, 484, 253, 516}});
-        v.push_back({HIT_TARGET_FPS, {494, 484, 638, 516}});
-        v.push_back({HIT_ADAPTIVE, {648, 484, 754, 516}});
-
-        // Activation Card Start Button
-        v.push_back({HIT_START, {562, 539, 736, 573}});
-
-        // Benchmark Row
-        for (int i = 0; i < 3; ++i)
-        {
-            int x = 26 + 247 * i;
-            v.push_back({HIT_BENCH_GAME + i, {x, 646, x + 234, 686}});
-        }
-        return v;
-    }();
-    return boxes;
-}
-
-inline bool effectSupported(int id)
-{
-    if (id == HIT_GUARD)
-        return scaleMode == ScaleMode::Eco;
-    if (id != HIT_HUD && id != HIT_SHARP && id != HIT_SHIMMER && id != HIT_SCENERY)
-        return true;
-    if (id == HIT_SHIMMER && scaleMode == ScaleMode::Flow)
-        return false;
-    return scaleMode == ScaleMode::FSR1 || scaleMode == ScaleMode::FastSharp || scaleMode == ScaleMode::Flow;
-}
+constexpr RECT advancedBox{406, 19, 536, 55}, gameBox{46, 188, 188, 222}, primaryBox{24, 266, 536, 316};
 
 inline int hitTest(int x, int y)
 {
     POINT pt{x, y};
-    for (const auto &b : layoutHits())
-        if (PtInRect(&b.rc, pt) && effectSupported(b.id))
-            return b.id;
+    if (PtInRect(&advancedBox, pt)) return HIT_ADVANCED;
+    if (!pathName.empty() && PtInRect(&gameBox, pt)) return HIT_PICK;
+    if (PtInRect(&primaryBox, pt)) return HIT_PRIMARY;
     return HIT_NONE;
+}
+
+inline int popup(HWND w, HMENU menu, RECT anchor, bool right = false)
+{
+    POINT pt{right ? anchor.right : anchor.left, anchor.bottom + 4};
+    ClientToScreen(w, &pt);
+    int command = TrackPopupMenu(menu, TPM_RETURNCMD | (right ? TPM_RIGHTALIGN : TPM_LEFTALIGN),
+                                 pt.x, pt.y, 0, w, nullptr);
+    DestroyMenu(menu);
+    return command;
+}
+
+inline int pickMenu(HWND w)
+{
+    auto m = CreatePopupMenu();
+    AppendMenu(m, MF_STRING, HIT_RUNNING, L"Running games…");
+    AppendMenu(m, MF_STRING, HIT_EXE, L"Choose game EXE…");
+    AppendMenu(m, MF_STRING, HIT_FOLDER, L"Choose folder…");
+    if (!gameLibrary.recent.empty())
+        AppendMenu(m, MF_STRING, HIT_RECENT, L"Recent games…");
+    return popup(w, m, pathName.empty() ? primaryBox : gameBox);
+}
+
+inline int advancedMenu(HWND w)
+{
+    auto m = CreatePopupMenu();
+    auto sub = [](HMENU parent, const wchar_t *label) {
+        auto child = CreatePopupMenu();
+        AppendMenu(parent, MF_POPUP, (UINT_PTR)child, label);
+        return child;
+    };
+    auto item = [](HMENU menu, int id, const wchar_t *label, bool on = false) {
+        AppendMenu(menu, MF_STRING | (on ? MF_CHECKED : 0), id, label);
+    };
+    if (!pathName.empty())
+    {
+        auto mode = sub(m, L"Scaling mode");
+        for (int i = 0; i < 6; ++i)
+            item(mode, HIT_MODE_BASE + i, modes[i], int(scaleMode) == i);
+        item(m, HIT_LEARN, L"Learning…");
+        auto fps = sub(m, L"Target FPS");
+        for (int i = 0; i < int(std::size(fpsOptions)); ++i)
+            item(fps, HIT_TARGET_FPS + i, to_wstring(fpsOptions[i]).c_str(), targetFps == fpsOptions[i]);
+        auto options = sub(m, L"Game settings");
+        if (scaleMode == ScaleMode::Eco)
+            item(options, HIT_GUARD, L"Eco Guard", ecoGuard);
+        if (scaleMode != ScaleMode::Display)
+            item(options, HIT_ADAPTIVE, L"Adaptive window size", adaptive);
+        if (scaleMode == ScaleMode::FSR1 || scaleMode == ScaleMode::FastSharp || scaleMode == ScaleMode::Flow)
+        {
+            item(options, HIT_SCENERY, L"Scenery boost", sceneryBoost);
+            if (scaleMode != ScaleMode::Flow)
+                item(options, HIT_SHIMMER, L"Anti-shimmer", antiShimmer);
+            auto sharp = sub(options, L"Sharpness");
+            for (int i = 0; i < 3; ++i)
+                item(sharp, HIT_SHARP + i, i == 0 ? L"Low" : i == 1 ? L"Medium" : L"High", sharpLevel == i);
+            item(options, HIT_HUD, L"In-game HUD", showHud);
+        }
+        item(options, HIT_BOOST, L"Power and boost", gameBoost);
+        item(options, HIT_AUTOWATCH, L"Auto-Watch", autoWatch);
+        item(m, HIT_AUTOTUNE, L"Auto Tune");
+        AppendMenu(m, MF_SEPARATOR, 0, nullptr);
+    }
+    auto bench = sub(m, L"Benchmark");
+    if (!pathName.empty())
+    {
+        item(bench, HIT_BENCH_GAME, L"Test game only (45 s)");
+        item(bench, HIT_BENCH_SCALE, L"Test scaling (45 s)");
+    }
+    item(bench, HIT_BENCH_RESULTS, L"Results");
+    item(m, HIT_TRAY, L"Hide to tray");
+    return popup(w, m, advancedBox, true);
 }
 
 struct PanelUi
@@ -117,7 +131,7 @@ struct PanelUi
     Ptr<ID2D1HwndRenderTarget> rt;
     Ptr<ID2D1SolidColorBrush> brush;
     Ptr<ID2D1Bitmap> iconBmp, logo;
-    Ptr<IDWriteTextFormat> fmtTitle, fmtSub, fmtLabel, fmtLabelCenter, fmtBig, fmtSmall, fmtSmallCenter, fmtSmallRight;
+    Ptr<IDWriteTextFormat> fmtTitle, fmtSub, fmtAction, fmtLabelCenter, fmtBig, fmtSmall, fmtSmallCenter, fmtNote;
 
     void initFactories()
     {
@@ -144,12 +158,13 @@ struct PanelUi
         };
         makeFmt(30.0f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fmtTitle);
         makeFmt(13.0f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, fmtSub);
-        makeFmt(14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fmtLabel);
+        makeFmt(17.f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, fmtAction);
         makeFmt(14.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, fmtLabelCenter);
-        makeFmt(23.0f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, fmtBig);
+        makeFmt(25.0f, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fmtBig);
         makeFmt(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, fmtSmall);
-        makeFmt(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, fmtSmallCenter);
-        makeFmt(12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, fmtSmallRight);
+        makeFmt(14.f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, fmtSmallCenter);
+        makeFmt(13.f, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, fmtNote);
+        fmtNote->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
     }
 
     void ensureTarget(HWND hwnd)
@@ -157,7 +172,7 @@ struct PanelUi
         initFactories();
         if (rt)
             return;
-        RECT rc{0, 0, PANEL_W, PANEL_H};
+        RECT rc{0, 0, test ? TEST_W : PANEL_W, test ? TEST_H : PANEL_H};
         D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();
         props.dpiX = 96.0f;
         props.dpiY = 96.0f;
@@ -194,6 +209,7 @@ struct PanelUi
 
     void discard()
     {
+        vista = nullptr;
         logo = nullptr;
         iconBmp = nullptr;
         brush = nullptr;
@@ -203,7 +219,7 @@ struct PanelUi
     void shutdown()
     {
         discard();
-        fmtTitle = fmtSub = fmtLabel = fmtLabelCenter = fmtBig = fmtSmall = fmtSmallCenter = fmtSmallRight = nullptr;
+        fmtTitle = fmtSub = fmtAction = fmtLabelCenter = fmtBig = fmtSmall = fmtSmallCenter = fmtNote = nullptr;
         wic = nullptr;
         dwrite = nullptr;
         d2d = nullptr;
@@ -232,43 +248,84 @@ struct PanelUi
         rt->DrawTextW(s.c_str(), UINT32(s.size()), fmt, D2D1::RectF(x, y, x + w, y + h), brush.get());
     }
 
-    void drawSparkline(float sx, float sy, float sw, float sh, const vector<int> &hist, uint32_t rgb, float fillAlpha)
+    // Paint the static landscape once per panel surface. Scaling releases the bitmap.
+    Ptr<ID2D1Bitmap> vista;
+    void landscape()
     {
-        if (hist.size() < 2)
-            return;
-        Ptr<ID2D1PathGeometry> geo, area;
-        if (FAILED(d2d->CreatePathGeometry(geo.put())) || FAILED(d2d->CreatePathGeometry(area.put())))
-            return;
-        Ptr<ID2D1GeometrySink> sink, aSink;
-        if (FAILED(geo->Open(sink.put())) || FAILED(area->Open(aSink.put())))
-            return;
-
-        int n = int(hist.size());
-        auto ptAt = [&](int k) {
-            float px = sx + 12.0f + (sw - 24.0f) * k / float(max(1, kHistCap - 1));
-            float py = sy + sh - 10.0f - (sh - 34.0f) * clamp(hist[k], 0, 100) / 100.0f;
-            return D2D1::Point2F(px, py);
+        if (vista) return;
+        constexpr int W = 512, H = 172;
+        vector<UINT32> pixels(W * H);
+        auto mix = [](unsigned a, unsigned b, float t) {
+            t = clamp(t, 0.f, 1.f);
+            unsigned c = 0;
+            for (int k : {0, 8, 16})
+                c |= unsigned((1-t)*((a>>k)&255) + t*((b>>k)&255)) << k;
+            return c;
         };
-        D2D1_POINT_2F p0 = ptAt(0);
-        sink->BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
-        aSink->BeginFigure(D2D1::Point2F(p0.x, sy + sh - 10.0f), D2D1_FIGURE_BEGIN_FILLED);
-        aSink->AddLine(p0);
-        for (int k = 1; k < n; ++k)
+        auto hash = [](unsigned n) {
+            n ^= n >> 16; n *= 0x7feb352d; n ^= n >> 15;
+            return n;
+        };
+        for (int x = 0; x < W; ++x)
         {
-            auto p = ptAt(k);
-            sink->AddLine(p);
-            aSink->AddLine(p);
+            const float f = float(x);
+            float peak = 112 - max(0.f, 53 - abs(f-352)*.86f) - max(0.f, 44 - abs(f-491)*.74f);
+            peak += 3*sin(f*.27f) + 1.6f*sin(f*.73f) + hash(x)%3;
+            float shore = 126 - max(0.f, (f-424)*.58f) - max(0.f, (362-f)*.34f) + 2*sin(f*.17f);
+            for (int y = 0; y < H; ++y)
+            {
+                const float dx = f-414, dy = float(y-63);
+                const float d = sqrtf(dx*dx + dy*dy);
+                unsigned n = hash(x+W*y);
+                unsigned c = mix(0x172444, 0x47CBC5, y/118.f);
+                c = mix(c, 0x82F5CF, .55f - d/163);
+                if (y < 70 && n%269 == 0) c = 0xA9ECE9;
+                if (d < 34 && (y < 67 || y%6 > (y-67)/9))
+                    c = mix(c, mix(0xEDFFE1, 0x70FFCA, (y-30)/72.f), 34-d);
+                if (y > 87 + 9*sin(f*.072f) + 8*sin(f*.14f) + hash(x)%4)
+                    c = 0x34869A;
+                if (y > peak)
+                    c = mix(0x245576, 0x203452, (y-60)/62.f);
+                if (y > shore)
+                    c = 0x142845;
+                if (y >= 124)
+                {
+                    float shine = 1 - abs(dx + float(hash(y)%33)-16) / (16 + .5f*(y-124));
+                    c = mix(0x206179, 0x101D34, (y-124)/50.f);
+                    if (hash(y)%3) c = mix(c, 0x75F5D7, shine*.76f);
+                    if (hash(y*W+x/13)%13 == 0) c = mix(c, 0x83C5E5, .18f);
+                }
+                if (y > 145 - abs(f-401)*.22f + 2*sin(f*.08f))
+                    c = 0x10223B;
+                if (y > 186 - abs(f-395)*.48f + 2*cos(f*.11f))
+                    c = 0x091526;
+                pixels[y*W+x] = c;
+            }
         }
-        aSink->AddLine(D2D1::Point2F(ptAt(n - 1).x, sy + sh - 10.0f));
-        sink->EndFigure(D2D1_FIGURE_END_OPEN);
-        aSink->EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink->Close();
-        aSink->Close();
-
-        brush->SetColor(col(rgb, fillAlpha));
-        rt->FillGeometry(area.get(), brush.get());
-        brush->SetColor(col(rgb, 0.95f));
-        rt->DrawGeometry(geo.get(), brush.get(), 1.8f);
+        for (int x=240; x<W; x+=3+hash(x)%8)
+        {
+            int base = int(193 - abs(x-395)*.48f);
+            int h = 10 + hash(x*3)%28;
+            for (int i=0; i<h; ++i)
+            {
+                int y = base - h + i, half = (i*3/4 + i%8)/5;
+                if (y>=H) continue;
+                for (int j=max(0,x-half); j<=min(W-1,x+half); ++j)
+                    pixels[y*W+j] = 0x091526;
+            }
+        }
+        for (int y=0; y<H; ++y)
+            for (int x=0; x<W; ++x)
+            {
+                auto &p = pixels[y*W+x];
+                float t = clamp((x-165.f)/226.f, 0.f, 1.f);
+                p = 0xff000000 | mix(0x172337, p, t*t*(3-2*t));
+                int u = max(0, max(15-x, x-W+16)), v = max(0, max(15-y, y-H+16));
+                if (u*u+v*v > 225) p = 0;
+            }
+        auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                                                            D2D1_ALPHA_MODE_PREMULTIPLIED));
+        check_hresult(rt->CreateBitmap({W,H}, pixels.data(), W*4, props, vista.put()));
     }
 
     void render(HWND w)
@@ -280,231 +337,82 @@ struct PanelUi
             ensureTarget(w);
             rt->BeginDraw();
 
-            constexpr uint32_t cBg = 0x0C111A, cCard = 0x161E2C, cCardHov = 0x222E44, cCardHi = 0x1E2D40,
-                               cMint = 0x6BEFC5, cMintHov = 0x8EF7D6, cCyan = 0x60B9FF, cAmber = 0xFFB86C,
-                               cInk = 0xF0F4FA, cMuted = 0x9FB2C9, cBorder = 0x283449;
-
-            rt->Clear(col(cBg));
-
-            // Subtle ambient top glow
+            constexpr unsigned bg=0x0D131F, ink=0xF4F7FE, mint=0x64EAC4, muted=0xA9BBD3, border=0x30425A;
+            rt->Clear(col(bg));
+            auto hot = [](int id) { return hoverId == id || focusId == id; };
+            auto line = [&](float x,float y,float u,float v,unsigned c,float width=1.5f) {
+                brush->SetColor(col(c));
+                rt->DrawLine({x,y},{u,v},brush.get(),width);
+            };
+            auto dot = [&](float x,float y,float r,unsigned c) {
+                brush->SetColor(col(c));
+                rt->FillEllipse({{x,y},r,r},brush.get());
+            };
+            if (logo) rt->DrawBitmap(logo.get(), {24,18,60,54});
+            text(68,14,110,44,L"Glide",fmtTitle.get(),ink);
+            roundBox(406,19,130,36,10,hot(HIT_ADVANCED)?0x23364D:0x151F30,focusId==HIT_ADVANCED?mint:border);
+            for(int i=0;i<3;++i)
             {
-                D2D1_GRADIENT_STOP stops[2] = {{0.0f, col(0x16263A, 0.55f)}, {1.0f, col(cBg, 0.0f)}};
-                Ptr<ID2D1GradientStopCollection> sc;
-                Ptr<ID2D1LinearGradientBrush> lg;
-                if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, sc.put())) &&
-                    SUCCEEDED(rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0, 0}, {0, 180}),
-                                                            sc.get(), lg.put())))
-                {
-                    rt->FillRectangle(D2D1::RectF(0, 0, float(PANEL_W), 180.0f), lg.get());
-                }
+                float y=31.f+i*6;
+                line(421,y,438,y,muted);
+                dot(i==1?433:426,y,2.6f,ink);
             }
+            text(445,19,81,36,L"Advanced",fmtLabelCenter.get(),ink);
 
-            // Header
-            if (logo)
-                rt->DrawBitmap(logo.get(), D2D1::RectF(26, 14, 62, 50));
-            text(70, 10, 100, 42, L"Glide", fmtTitle.get(), cInk);
-            text(170, 18, 320, 28,
-                 recorder.process ? L"BENCHMARK ACTIVE"
-                 : integrated     ? L"INTEGRATED GPU  •  LOCAL"
-                                  : L"DISCRETE GPU  •  LOCAL",
-                 fmtSmall.get(), cMint);
-
-            roundBox(504, 18, 124, 32, 9, hoverId == HIT_AUTOTUNE ? cCardHi : cCard, cBorder);
-            text(504, 18, 124, 32, L"Auto Tune", fmtSmallCenter.get(), cMint);
-            roundBox(638, 18, 116, 32, 9, hoverId == HIT_TRAY ? cCardHov : cCard, cBorder);
-            text(638, 18, 116, 32, L"Hide to Tray", fmtSmallCenter.get(), cMuted);
-
-            wstring freeStr = to_wstring(freeGbTenths / 10) + L"." + to_wstring(freeGbTenths % 10) + L" GB free";
-            text(28, 54, 726, 22,
-                 gpuName + L"  •  " + to_wstring(cpuCores) + L" threads  •  " + to_wstring(gb) + L" GB (" + freeStr +
-                     L")  •  " + to_wstring(GetSystemMetrics(SM_CXSCREEN)) + L"×" +
-                     to_wstring(GetSystemMetrics(SM_CYSCREEN)) + L" @ " + to_wstring(displayHz) + L"Hz",
-                 fmtSub.get(), freeGbTenths < 15 ? cAmber : cMuted);
-
-            // Telemetry cards + Sparkline
-            int vals[] = {cpu, gpu.load(), ram};
-            const wchar_t *keys[] = {L"CPU", L"GPU 3D", L"RAM"};
-            for (int i = 0; i < 3; i++)
+            bool selected = !pathName.empty();
+            auto name = fs::path(pathName).stem().wstring();
+            if (!_wcsicmp(name.c_str(),L"u4") || !_wcsicmp(name.c_str(),L"u4-l"))
+                name = L"Uncharted 4";
+            landscape();
+            rt->DrawBitmap(vista.get(), {24,74,536,246});
+            roundBox(24,74,512,172,16,0,border,0.f);
+            bool pending = armUntil != 0;
+            dot(51,101,4,recorder.process ? 0xFFBA75 : mint);
+            text(64,89,252,24,recorder.process ? L"BENCHMARK ACTIVE" : pending ? L"WAITING FOR GAME" :
+                 gameOpen ? L"GAME OPEN" : selected ? L"SELECTED GAME" : L"QUICK START",fmtSmall.get(),mint);
+            bool icon = selected && iconBmp;
+            if (icon) rt->DrawBitmap(iconBmp.get(), {46,121,78,153});
+            text(icon?88.f:46.f,115,icon?250.f:295.f,42,selected?name:L"Ready to play?",fmtBig.get(),ink);
+            wstring info = selected ? wstring(modes[int(scaleMode)]) + L"   /   " + to_wstring(targetFps) +
+                L" FPS target   /   " + (learning==2?L"Auto learning":learning?L"Observe mode":L"Learning off")
+                : L"Select a game or drop its folder here.";
+            text(46,153,324,25,info,fmtSub.get(),0xC2D5EE);
+            if (selected)
             {
-                float x = 26.0f + 166.0f * i;
-                roundBox(x, 86, 156, 68, 12, cCard, cBorder);
-                text(x + 14, 96, 72, 22, keys[i], fmtSmall.get(), cMuted);
-                text(x + 76, 91, 66, 32, vals[i] < 0 ? L"—" : to_wstring(vals[i]) + L"%", fmtBig.get(), cInk);
-                roundBox(x + 14, 136, 128, 6, 3, cBg);
-                if (vals[i] > 0)
-                    roundBox(x + 14, 136, 128.0f * vals[i] / 100.0f, 6, 3,
-                             vals[i] > 90 ? cAmber : (i == 0 ? cCyan : cMint));
-            }
-
-            {
-                float sx = 524, sy = 86, sw = 230, sh = 68;
-                roundBox(sx, sy, sw, sh, 12, cCard, cBorder);
-                text(sx + 12, sy + 5, 110, 18, L"LOAD TREND", fmtSmall.get(), cMuted);
-                text(sx + 122, sy + 5, 96, 18, L"CPU  /  GPU", fmtSmallRight.get(), cMint);
-                vector<int> cSnap, gSnap;
-                {
-                    lock_guard<mutex> lk(histMutex);
-                    cSnap = cpuHist;
-                    gSnap = gpuHist;
-                }
-                drawSparkline(sx, sy, sw, sh, cSnap, cCyan, 0.14f);
-                drawSparkline(sx, sy, sw, sh, gSnap, cMint, 0.18f);
-            }
-
-            // Game Library Card
-            roundBox(26, 166, 728, 112, 14, cCard, cBorder);
-            if (iconBmp)
-            {
-                rt->DrawBitmap(iconBmp.get(), D2D1::RectF(42, 178, 78, 214));
+                roundBox(46,188,142,34,9,hot(HIT_PICK)?0x354A63:0x23354C,focusId==HIT_PICK?mint:0x3C536F);
+                text(52,188,108,34,L"Change game",fmtLabelCenter.get(),ink);
+                line(163,203,168,208,ink); line(168,208,173,203,ink);
             }
             else
+                text(46,188,287,34,shortcut ? L"Already playing? Press F8 in the game." : L"F8 is busy. Pick your game below.",fmtSub.get(),mint);
+            wstring action = pending? L"Cancel start" : !selected? L"Choose game" :
+                             gameOpen? L"Start scaling" : launchUntil > GetTickCount64()? L"Launching…" : L"Launch game";
+            if(focusId==HIT_PRIMARY) roundBox(21,263,518,56,15,bg,ink);
+            roundBox(24,266,512,50,12,hot(HIT_PRIMARY)?0x98F9D9:mint);
+            text(24,266,512,50,action,fmtAction.get(),0x062C29);
+            wstring help;
+            if (pending) help = L"Switch to your game within 30 seconds. Alt+Tab stops scaling.";
+            else if (!selected) help = L"Choose a running game, an EXE or a folder.";
+            else if (!shortcut) help = L"F8 is busy. Open the game, then click Start scaling and switch back.";
+            else if (autoWatch) help = L"Auto-Watch starts scaling when you switch to the game. F8 stops it.";
+            else help = L"Use windowed mode. Press F8 in the game to start or stop scaling.";
+            text(22,325,516,27,help,fmtSmallCenter.get(),ink);
+            wstring note = statusLine;
+            if (note.empty())
+                note = freeGbTenths < 16 ? L"Low memory. Close unused apps or lower texture quality." :
+                       gpuName + L"   •   " + to_wstring(gb.load()) + L" GB RAM";
+            text(18,349,524,38,note,fmtNote.get(),freeGbTenths<16?0xFFBB79:muted);
+            line(24,393,536,393,0x243147,1);
+            int load[] = {cpu.load(),gpu.load(),ram.load()};
+            const wchar_t *label[] = {L"CPU",L"GPU",L"RAM"};
+            for (int i=0;i<3;++i)
             {
-                roundBox(42, 178, 36, 36, 9, cCardHi, cBorder);
-                text(42, 178, 36, 36, L"G", fmtLabelCenter.get(), cMint);
+                float x=24+i*180.f;
+                text(x,395,42,34,label[i],fmtSmall.get(),muted);
+                roundBox(x+45,410,60,5,2.5f,0x263449);
+                if (load[i]>0) roundBox(x+45,410,.6f*min(load[i],100),5,2.5f,load[i]>=95?0xFFBA75:mint);
+                text(x+109,395,44,34,load[i]<0?L"—":to_wstring(load[i])+L"%",fmtSmallCenter.get(),ink);
             }
-
-            text(90, 175, 440, 24,
-                 pathName.empty() ? L"No game selected — pick Running, EXE, or drop folder"
-                                  : fs::path(pathName).filename().wstring(),
-                 fmtLabel.get(), cInk);
-            text(90, 198, 440, 18,
-                 pathName.empty() ? L"Supports DirectX 11/12 windowed games"
-                                  : fs::path(pathName).parent_path().wstring(),
-                 fmtSub.get(), cMuted);
-
-            roundBox(542, 180, 96, 28, 8, hoverId == HIT_RUNNING ? cCardHi : cBg, cBorder);
-            text(542, 180, 96, 28, L"Running ▾", fmtSmallCenter.get(), cMint);
-            roundBox(648, 180, 90, 28, 8, hoverId == HIT_RECENT ? cCardHi : cBg, cBorder);
-            text(648, 180, 90, 28, L"Recent ▾", fmtSmallCenter.get(), cMint);
-
-            const wchar_t *names[] = {L"Select EXE", L"Open folder", L"Launch game"};
-            for (int i = 0; i < 3; i++)
-            {
-                float x = 42.0f + i * 242.0f;
-                bool isLaunch = (i == 2);
-                bool hov = (hoverId == HIT_EXE + i);
-                roundBox(x, 228, 218, 38, 10, isLaunch ? (hov ? cMintHov : cMint) : (hov ? cCardHov : cBg),
-                         isLaunch ? 0 : cBorder);
-                text(x, 228, 218, 38, names[i], fmtLabelCenter.get(), isLaunch ? cBg : cInk);
-            }
-
-            // Scaling & Smoothness Engine
-            text(28, 284, 600, 20, L"SCALING & SMOOTHNESS ENGINE", fmtSmall.get(), cMuted);
-            const wchar_t *modes[] = {L"FSR 1.0", L"Fast Sharp", L"Motion Flow", L"Display", L"Windows", L"Eco"};
-            const wchar_t *subModes[] = {L"EASU + RCAS", L"1-Pass CAS", L"Optical Flow",
-                                         L"Mode switch", L"DWM",        L"Low overhead"};
-            int selected = int(scaleMode);
-            for (int i = 0; i < 6; ++i)
-            {
-                float x = 26.0f + 122.0f * i;
-                bool sel = (i == selected);
-                bool hov = (hoverId == HIT_MODE_BASE + i);
-                roundBox(x, 306, 117, 50, 10, sel ? (hov ? cMintHov : cMint) : (hov ? cCardHov : cCard),
-                         sel ? 0 : cBorder);
-                text(x, 310, 117, 22, modes[i], fmtLabelCenter.get(), sel ? cBg : cInk);
-                text(x, 332, 117, 18, subModes[i], fmtSmallCenter.get(), sel ? 0x162A28 : cMuted);
-            }
-            const wchar_t *modeDesc[] = {
-                L"Two-pass spatial scaling with edge reconstruction and sharpening.",
-                L"1-pass Catmull-Rom + CAS via DirectComposition: fast sharpness with minimal integrated-GPU "
-                L"bandwidth.",
-                L"Experimental interpolation. Pauses under load. Can add input delay.",
-                L"Temporarily changes the display mode. No capture or overlay.",
-                L"Windows DWM live thumbnail compositor fallback if capture is blocked.",
-                ecoGuard ? L"Switch to Windows scaling if the output queue keeps stalling or RAM runs low."
-                         : L"Direct copy at source size. Windows scales the image. No effects or generated frames."};
-            text(28, 364, 726, 22, modeDesc[selected], fmtSub.get(), cMuted);
-
-            // Visuals & Optimization Controls (2 rows of 3 pills)
-            const wchar_t *sharpNames[] = {L"Sharpness: Low", L"Sharpness: Med", L"Sharpness: High"};
-            struct Pill
-            {
-                int id;
-                float x, y, w;
-                wstring txt;
-                bool on;
-            };
-            Pill pills[] = {
-                {HIT_SCENERY, 26, 396, 236, wstring(L"Scenery Boost: ") + (sceneryBoost ? L"ON" : L"OFF"),
-                 sceneryBoost},
-                {HIT_SHIMMER, 270, 396, 240, wstring(L"Anti-Shimmer: ") + (antiShimmer ? L"ON" : L"OFF"), antiShimmer},
-                {HIT_SHARP, 518, 396, 236, sharpNames[sharpLevel], true},
-                {HIT_BOOST, 26, 438, 236, wstring(L"Power & Boost: ") + (gameBoost ? L"ON" : L"OFF"), gameBoost},
-                {HIT_AUTOWATCH, 270, 438, 240, wstring(L"Auto-Watch: ") + (autoWatch ? L"ON" : L"OFF"), autoWatch},
-                {HIT_HUD, 518, 438, 236, wstring(L"In-Game HUD: ") + (showHud ? L"ON" : L"OFF"), showHud},
-            };
-            if (scaleMode == ScaleMode::Eco)
-                pills[0] = {HIT_GUARD, 26, 396, 236, ecoGuard ? L"Eco Guard  /  ON" : L"Eco Guard  /  OFF", ecoGuard};
-            for (auto &pl : pills)
-            {
-                if (!effectSupported(pl.id))
-                {
-                    pl.on = false;
-                    pl.txt = pl.txt.substr(0, pl.txt.find(L':')) + L"  /  N/A";
-                }
-                bool hov = (hoverId == pl.id);
-                roundBox(pl.x, pl.y, pl.w, 34, 9, hov ? cCardHov : (pl.on ? cCardHi : cCard), pl.on ? cMint : cBorder);
-                text(pl.x, pl.y, pl.w, 34, pl.txt, fmtSmallCenter.get(), pl.on ? cMint : cMuted);
-            }
-
-            // Adaptive Resolution Row
-            roundBox(26, 484, 227, 32, 9, hoverId == HIT_LEARN ? cCardHov : cCard, learning ? cMint : cBorder);
-            text(26, 484, 227, 32, learning == 2 ? L"Learning  /  Auto  ▾" :
-                 learning ? L"Learning  /  Observe  ▾" : L"Learning  /  Off  ▾",
-                 fmtLabelCenter.get(), learning ? cMint : cMuted);
-            text(267, 484, 216, 32, L"Adaptive window size", fmtLabel.get(), cInk);
-            roundBox(494, 484, 144, 32, 9, hoverId == HIT_TARGET_FPS ? cCardHov : cCard, cBorder);
-            text(494, 484, 144, 32, L"Target: " + to_wstring(targetFps) + L" FPS", fmtSmallCenter.get(), cMint);
-            roundBox(648, 484, 106, 32, 9,
-                     adaptive ? (hoverId == HIT_ADAPTIVE ? cMintHov : cMint)
-                              : (hoverId == HIT_ADAPTIVE ? cCardHov : cCard),
-                     adaptive ? 0 : cBorder);
-            text(648, 484, 106, 32, adaptive ? L"ON" : L"OFF", fmtLabelCenter.get(), adaptive ? cBg : cMuted);
-
-            // Activation Card
-            roundBox(26, 528, 728, 78, 14, cCard, cBorder);
-            text(44, 536, 500, 28,
-                 shortcut ? L"F8     Toggle scaling in active game" : L"Hotkey busy   /   Use Start scaling",
-                 fmtLabel.get(), cMint);
-            roundBox(562, 539, 174, 34, 10, hoverId == HIT_START ? cMintHov : cMint);
-            text(562, 539, 174, 34, armUntil ? L"Cancel start" : L"Start scaling", fmtLabelCenter.get(), cBg);
-
-            wstring fn = pathName.empty() ? L"" : fs::path(pathName).filename().wstring();
-            for (auto &ch : fn)
-                ch = towlower(ch);
-            text(44, 574, 692, 22,
-                 (fn == L"u4.exe" || fn == L"u4-l.exe" || fn == L"tll.exe")
-                     ? L"Uncharted  •  1280×720 windowed, 80% for detail or 70% for speed. Enable V-Sync for tearing."
-                     : L"Use Windowed SDR smaller than screen. Alt + Tab or F8 restores cleanly.",
-                 fmtSub.get(), cMuted);
-
-            // Benchmark Row
-            text(28, 620, 600, 20, L"BENCHMARK    /    45 SECONDS (INTEL PRESENTMON)", fmtSmall.get(), cMuted);
-            const wchar_t *actions[] = {L"Test game only", L"Test scaling", L"Results"};
-            for (int i = 0; i < 3; ++i)
-            {
-                float x = 26.0f + 247.0f * i;
-                bool hov = (hoverId == HIT_BENCH_GAME + i);
-                roundBox(x, 646, 234, 40, 10, hov ? cCardHov : cCard, cBorder);
-                text(x, 646, 234, 40, actions[i], fmtLabelCenter.get(), cMint);
-            }
-
-            // Live Status Footer
-            roundBox(26, 702, 728, 44, 12, cCard, active ? cMint : cBorder);
-            wstring foot = statusLine;
-            if (active)
-            {
-                foot = L"ACTIVE  •  " + to_wstring(widthNow) + L"×" + to_wstring(heightNow) + L" → " +
-                       to_wstring(outWidthNow) + L"×" + to_wstring(outHeightNow);
-                if (liveGameFps > 0)
-                    foot += L"  •  Capture " + to_wstring(liveGameFps) + L" / Out " + to_wstring(liveOutFps) +
-                            L" FPS (" + to_wstring(liveFrameMs) + L" ms)";
-            }
-            else if (freeGbTenths < 16 && statusLine.find(L"Ready") == 0)
-            {
-                foot = L"Low free RAM (" + freeStr + L") — try Eco, lower textures and close unused apps.";
-            }
-            text(42, 702, 696, 44, foot, fmtLabel.get(), active ? cMint : (freeGbTenths < 15 ? cAmber : cMuted));
 
             // Test pixel marker centered so 780x766 -> 800x640 maps center near (400, 296).
             if (test)
