@@ -32,6 +32,7 @@ enum HitId
     HIT_HUD = 25,
     HIT_GUARD = 26,
     HIT_LEARN = 27,
+    HIT_DYNAMIC = 28,
     HIT_TARGET_FPS = 80,
     HIT_ADAPTIVE = 31,
     HIT_START = 40,
@@ -89,6 +90,7 @@ inline int advancedMenu(HWND w)
         for (int i = 0; i < 6; ++i)
             item(mode, HIT_MODE_BASE + i, modes[i], int(scaleMode) == i);
         item(m, HIT_LEARN, L"Learning…");
+        item(m, HIT_DYNAMIC, L"Dynamic 30–35 FPS (Auto, RTSS, all games)", dynamicEnabled);
         auto fps = sub(m, L"Target FPS");
         for (int i = 0; i < int(std::size(fpsOptions)); ++i)
             item(fps, HIT_TARGET_FPS + i, to_wstring(fpsOptions[i]).c_str(), targetFps == fpsOptions[i]);
@@ -373,8 +375,10 @@ struct PanelUi
             bool icon = selected && iconBmp;
             if (icon) rt->DrawBitmap(iconBmp.get(), {46,121,78,153});
             text(icon?88.f:46.f,115,icon?250.f:295.f,42,selected?name:L"Ready to play?",fmtBig.get(),ink);
-            wstring info = selected ? wstring(modes[int(scaleMode)]) + L"   /   " + to_wstring(targetFps) +
-                L" FPS target   /   " + (learning==2?L"Auto learning":learning?L"Observe mode":L"Learning off")
+            wstring info = selected ? wstring(modes[int(scaleMode)]) + L"   /   " +
+                (dynamicEnabled && learning == 2 ? wstring(limiterReady() ? L"30–35 ready" : L"RTSS offline")
+                                                  : to_wstring(targetFps) + L" FPS target") +
+                L"   /   " + (learning==2?L"Auto learning":learning?L"Observe mode":L"Learning off")
                 : L"Select a game or drop its folder here.";
             text(46,153,324,25,info,fmtSub.get(),0xC2D5EE);
             if (selected)

@@ -23,3 +23,5 @@ $env:LIB="$vc\lib\x64;$sdk\um\x64;$sdk\ucrt\x64"
 if($LASTEXITCODE){throw 'Icon resource build failed'}
 & "$vc\bin\Hostx64\x64\cl.exe" /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /DUNICODE /D_UNICODE /Fo:bin\ /Fe:bin\Glide.exe glide.cpp .sdk/Glide.res /link /subsystem:windows windowsapp.lib d3d11.lib dxgi.lib d3dcompiler.lib dcomp.lib d2d1.lib dwrite.lib windowscodecs.lib winmm.lib avrt.lib powrprof.lib user32.lib gdi32.lib shell32.lib ole32.lib dwmapi.lib pdh.lib uuid.lib
 if($LASTEXITCODE){throw 'Compile failed'}
+& "$vc\bin\Hostx64\x64\cl.exe" /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /DUNICODE /D_UNICODE /Fo:bin\ /Fe:bin\GlideLimiter.exe limiter.cpp /link user32.lib shell32.lib ole32.lib uuid.lib
+if($LASTEXITCODE){throw 'Limiter build failed'}

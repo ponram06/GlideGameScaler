@@ -114,6 +114,36 @@ constexpr int defaultLearning = 2; // Auto
 int learning = defaultLearning;
 
 #include <iomanip>
+#include "dynamic.h"
+winrt::handle limitMap;
+LimitState *limiter = nullptr;
+bool dynamicEnabled = false;
+bool limiterReady()
+{
+    return limiter && limiter->ready == 1 && GetTickCount()-DWORD(limiter->heartbeat) < 2500;
+}
+void startLimiter()
+{
+    if (!dynamicEnabled || limiterReady() || test) return;
+    const auto id = GetCurrentProcessId();
+    if (!limiter)
+    {
+        auto map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                      sizeof(LimitState), LimitState::name(id).c_str());
+        if (!map) return;
+        const bool exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        limitMap.attach(map);
+        if (exists) return;
+        limiter = static_cast<LimitState*>(MapViewOfFile(map, FILE_MAP_WRITE, 0, 0, sizeof(LimitState)));
+        if (!limiter) return;
+    }
+    wchar_t sys[MAX_PATH]{};
+    if (!GetSystemDirectoryW(sys, MAX_PATH)) return;
+    auto ps = fs::path(sys) / L"WindowsPowerShell/v1.0/powershell.exe";
+    auto args = L"-NoProfile -NonInteractive -WindowStyle Hidden -File \"" + (home / L"Dynamic.ps1").wstring()
+                + L"\" -OwnerId " + to_wstring(id);
+    ShellExecuteW(panel, L"open", ps.c_str(), args.c_str(), home.c_str(), SW_HIDE);
+}
 #include "learn.h"
 #include "stalls.h"
 shared_ptr<StallLog> lastRun;
@@ -1769,6 +1799,9 @@ void begin(HWND g, int rescue = -1)
         if (identified)
             log->training.syncedLimit = syncedFrameLimit(pathName);
         log->attachGame(g, (identified && learning && !benchmark) || soak);
+        if (identified && dynamicEnabled && learning == 2 && !benchmark && !log->training.syncedLimit &&
+            limiterReady())
+            log->training.limitPid = log->pid;
         auto chosen = scaleMode;
         if ((identified && learning && !benchmark) || soak || testRescue)
         {
@@ -1819,11 +1852,13 @@ void begin(HWND g, int rescue = -1)
         }
         // Keep measured runs on the explicitly selected backend.
         log->open(dir, chosen, adaptive, !test && ecoGuard && !benchmark && rescue < 0, telemetryAdapter.get());
+        log->training.engageLimiter();
         monitored.store(log);
         worker = thread(run, g, chosen, adaptive, sceneryBoost, antiShimmer, sharpLevel, targetFps, gameBoost, showHud);
     }
     catch (...)
     {
+        if (lastRun) lastRun->training.releaseLimiter();
         monitored.store(nullptr);
         active = false;
         manualPauseUntilSwitch = true;
@@ -2110,6 +2145,17 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             break;
         case HIT_LEARN:
             tuningMenu(w);
+            break;
+        case HIT_DYNAMIC:
+            if (!gameLibrary.file.empty() && WritePrivateProfileStringW(L"Library", L"Dynamic",
+                    dynamicEnabled ? L"0" : L"1", gameLibrary.file.c_str()))
+            {
+                dynamicEnabled = !dynamicEnabled;
+                if (dynamicEnabled) startLimiter();
+                statusLine = dynamicEnabled ? L"Dynamic 30–35 enabled for Auto. Approve the RTSS helper if prompted."
+                                            : L"Dynamic limits off.";
+            }
+            else statusLine = L"Could not save the dynamic limiter setting.";
             break;
         case HIT_TRAY:
             toggleTray(w, true);
@@ -2644,6 +2690,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     DwmSetWindowAttribute(panel, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof corner);
 
     shortcut = !test && RegisterHotKey(panel, 1, MOD_NOREPEAT, VK_F8);
+    if (shortcut && !gameLibrary.file.empty())
+    {
+        dynamicEnabled = GetPrivateProfileIntW(L"Library", L"Dynamic", 0, gameLibrary.file.c_str()) == 1;
+        startLimiter();
+    }
     if (!test && !shortcut)
         statusLine = L"F8 hotkey busy (close older Glide or use Start scaling).";
     refreshGameOpen();

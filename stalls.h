@@ -272,6 +272,7 @@ struct StallLog
                    << "\nStallLogError=" << int(logError || logged != total)
                    << "\nSessionDurationMs=" << (tick - openedTick)
                    << "\nConfiguredSyncCap=" << training.syncedLimit
+                   << "\nDynamicRequested=" << int(training.limitPid != 0)
                    << "\nDisplayModeHz=" << displayRate.load()
                    << "\nGlideWorkingSetMiB=" << glideResident.load()
                    << "\nGlideGpuLocalMiB=" << glideLocal.load() << "\nGlideGpuNonLocalMiB=" << glideShared.load()
@@ -299,6 +300,9 @@ struct StallLog
                         status << '\n' << prefix << "EffectiveFPS=" << p.score.total / p.score.count;
                 };
                 writePhase("", training.primary);
+                if (training.limitPid)
+                    status << "\nRTSSProfileSamples=" << training.limitedSamples
+                           << "\nProbeBackoff=" << training.pacing.backoff;
                 if (mode == ScaleMode::Display)
                     status << "\nGameGpuPolls=" << training.directLoad.polls
                            << "\nGameGpuSaturated=" << training.directLoad.saturated

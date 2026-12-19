@@ -21,6 +21,7 @@ struct Training
         int load, free, reads, battery, mode;
         tune::Pace pace;
         int gameGpu;
+        int requested, applied, limiterError;
     };
     struct Phase
     {
@@ -36,6 +37,26 @@ struct Training
     bool enabled = false, closed = false, valid = true, counterReady = false, exhausted = false;
     int base = 0, selected = 0, target = 30, power = -1, policy = 0;
     int syncedLimit = 0;
+    DWORD limitPid = 0;
+    DynamicRate pacing;
+    bool engaged = false;
+    unsigned limitedSamples = 0;
+    void engageLimiter()
+    {
+        if (!limitPid || !enabled || !limiterReady()) return;
+        engaged = true;
+        limiter->target = pacing.cap;
+        limiter->pid = LONG(limitPid);
+    }
+    void releaseLimiter()
+    {
+        if (engaged && limiter)
+        {
+            limiter->pid = 0;
+            limiter->target = 0;
+        }
+        engaged = false;
+    }
     fs::path file;
     wstring context;
     tune::Bandit bandit;
@@ -145,6 +166,22 @@ struct Training
         {
             rows.reserve(256);
             load();
+            if (limitPid)
+            {
+                // Start from known choices, preserving exclusions. Don't let
+                // capped scores overwrite measurements from unpaced runs.
+                auto previous = bandit;
+                context += L"-dynamic35";
+                load();
+                for (int i = 0; i < 6; ++i)
+                    if (previous.modes[i].blocked && !previous.modes[i].automaticBlock)
+                    {
+                        bandit.modes[i].blocked = true;
+                        bandit.modes[i].automaticBlock = false;
+                    }
+                pacing.backoff = clamp(int(GetPrivateProfileIntW(context.c_str(), L"ProbeBackoff", 0,
+                                                                   file.c_str())), 0, 3);
+            }
             if (setting == 2)
                 selected = nextMode();
             if (selected < 0)
@@ -238,7 +275,25 @@ struct Training
         captureTenths = tenths(r.capture);
         if (selected == int(ScaleMode::Display) && !handoff)
             directLoad.add(gameGpu, r.process, target);
-        rows.push_back({second, r, load, free, reads, battery, handoff ? int(ScaleMode::Windows) : selected, pace, gameGpu});
+        int requested = 0, applied = 0, error = 0;
+        if (engaged)
+        {
+            if (!limiterReady()) { error = -1; releaseLimiter(); }
+            else
+            {
+                requested = limiter->target;
+                applied = limiter->applied;
+                error = limiter->error;
+                if (applied && !error) ++limitedSamples;
+                // Record the cap that was active during this sample before
+                // requesting the next one. Never wait in the renderer.
+                if (!error && requested == applied)
+                    limiter->target = pacing.update(r.process > 0 ? r.process : r.effective,
+                                                   gameGpu >= 0 ? gameGpu : load, pace.queued);
+            }
+        }
+        rows.push_back({second, r, load, free, reads, battery, handoff ? int(ScaleMode::Windows) : selected,
+                        pace, gameGpu, requested, applied, error});
         light = pressure.update(r.effective, target, load, free);
         if (allowRescue && valid && !handoff && rescueMode < 0)
             rescueMode = bandit.rescue(selected, s, part.invalid, part.silent);
@@ -283,8 +338,16 @@ struct Training
         {
             lock_guard<mutex> lock(gate);
             closed = true;
+            releaseLimiter();
             if (folder.empty() || !enabled) return;
             if (interrupted) valid = false;
+            if (limitPid && limitedSamples < 5)
+            {
+                valid = false;
+                summary = L"Too few confirmed RTSS samples. Pacing history unchanged.";
+            }
+            if (limitPid && valid && good && limitedSamples >= 20 && primary.score.usable())
+                WritePrivateProfileStringW(context.c_str(), L"ProbeBackoff", to_wstring(pacing.backoff).c_str(), file.c_str());
             // Score the two sides independently. A failed thumbnail does not
             // invalidate the measurements from the completed capture phase.
             bool saved = updateArm(selected, primary, good || handoff, handoff);
@@ -314,7 +377,8 @@ struct Training
             const auto tmp = folder / L"last-rates.tmp";
             ofstream log(tmp, ios::trunc);
             log << "Second,ProcessFramesPerSecond,Gpu3DPercent,AvailableMiB,GameReadMiBps,OnBattery,ModeId,"
-                   "CaptureFPS,EffectiveFPS,Source,SubmitGaps65,QueueGaps,SubmitGaps100,GameGpu3DPercent\n"
+                   "CaptureFPS,EffectiveFPS,Source,SubmitGaps65,QueueGaps,SubmitGaps100,GameGpu3DPercent,"
+                   "RequestedLimit,RTSSProfileLimit,LimiterError\n"
                 << fixed << setprecision(2);
             for (auto &s : rows)
             {
@@ -328,7 +392,7 @@ struct Training
                                s.rate.capture >= 0 ? "min(process|capture)" : "process")
                     << ',' << s.pace.gaps << ',' << s.pace.queued << ',' << s.pace.severe << ',';
                 if (s.gameGpu >= 0) log << s.gameGpu;
-                log << '\n';
+                log << ',' << s.requested << ',' << s.applied << ',' << s.limiterError << '\n';
             }
             log.close();
             if (log)

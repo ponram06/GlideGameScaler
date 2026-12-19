@@ -12,6 +12,18 @@ Glide is a native Windows 11 x64 scaler for smaller, windowed SDR games. It runs
 
 For Uncharted 4, try 1280×720 windowed, 16:9 and Low graphics. Let shaders finish. Compare 80% render scale for detail with 70% for speed. Try V-Sync if the image tears. Turn scaling off for menus if the cursor is misaligned.
 
+## Optional live frame limiter
+
+On a new installation, select a game and turn on **Advanced → Dynamic 30–35 FPS** once. This preference applies to all supported games in Auto. It requires a separate installation of RivaTuner Statistics Server (RTSS, tested with 7.3.5) in its default location. RTSS uses game hooks. Disable this option for protected games or where hooks are prohibited. RTSS can remain running after Glide exits.
+
+Only `bin/Dynamic.ps1` requests elevation for the small GlideLimiter helper. Approve it once per launch, wait for **30–35 ready**, then press F8 in the game. If the prompt is declined, Glide can still scale. Toggle the option off and on to retry. Benchmarks, Observe, Off and detected native Uncharted sync caps bypass this limiter.
+
+The controller starts at 35. After warmup it samples game submissions, falling back to capture when needed. Repeated slow samples or queue stalls lower the ceiling to 30. Steady delivery triggers a 35 FPS probe. Failed probes increase the time between retries under high load, up to 80 samples. Glide saves the retry setting locally after an eligible session. Five missing readings release the limit. No render-scale changes, generated frames or input buffers are required. A cap cannot raise low FPS, and pacing may affect input latency.
+
+The helper targets only the foreground executable and attempts to restore its previous numeric profile limit on focus loss, F8 stop or Glide exit. Global settings are left alone. RTSS identifies apps by filename. A profile can remain after use, and forced termination of the helper can leave a limit set. Check the game's RTSS profile if this happens. An existing lower cap, unsupported executable name, or game-specific detection rules can prevent limiting.
+
+After F8 stops, check `last-rates.csv` for `RequestedLimit`, `RTSSProfileLimit` and `LimiterError`. A confirmed profile value only verifies the RTSS setting. Use the game frame rates or PresentMon to check delivery. Error 1 means profile conflict or save failure, 2 means restoration failed, 3 means unsupported target and -1 means helper offline.
+
 A lower internal resolution reduces rendering work. External scaling also consumes resources and cannot guarantee an FPS target. Software cannot reconstruct missing detail perfectly. Compare the same checkpoint at the same settings with scaling off before judging changes.
 
 ## Offline learning

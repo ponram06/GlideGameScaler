@@ -1,6 +1,6 @@
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
-$files=@('Glide.exe','PresentMon.exe','PresentMon-LICENSE.txt','History.ps1','Record.ps1','Report.ps1','Uncharted.ps1')
+$files=@('Glide.exe','GlideLimiter.exe','Dynamic.ps1','PresentMon.exe','PresentMon-LICENSE.txt','History.ps1','Record.ps1','Report.ps1','Uncharted.ps1')
 if((Get-FileHash bin/PresentMon.exe).Hash -ne '809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A'){throw 'Unexpected recorder'}
 $stage=Join-Path '.sdk' ([guid]::NewGuid().ToString())
 $folder=New-Item -ItemType Directory -Path (Join-Path $stage 'bin')
