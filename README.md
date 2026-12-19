@@ -30,7 +30,11 @@ Play normally for at least 30 seconds. When scaling stops, Auto saves eligible s
 
 Glide keeps a local table of scores for each game, GPU, power source, window size, desktop resolution, refresh rate, target and guard configuration. It prefers an eligible mode scoring at least 88/100. If the best score falls short, Auto can test untried modes on later activations. Once all eligible modes have scores it picks the highest. The score rewards consistency up to the target. Rate dips, submission gaps of 65 ms or more and waits for a free output slot reduce it. The running average gives recent sessions more weight. A score is a heuristic, not a percentage improvement.
 
-Auto can switch once during an activation between Eco, Windows and Fast Sharp. After at least 20 usable intervals, a poor trial can yield to a previously measured mode scoring at least 12 points higher. Windows scaling with a missing counter can yield to a capture mode after 20 silent intervals. Glide does not introduce Display mode or change monitor timing mid-session. Automatic switches can briefly expose the source window. A failed mode may be excluded. An unmeasurable mode keeps its older scores but yields to measurable options. Choose Observe to retest it or reset its learning.
+With Eco Guard enabled, Auto checks available memory and recent integrated GPU load at startup. Under pressure it prefers eligible Display if you selected it. It can also replace a Fast Sharp trial with Windows or Eco. The session log records this as `PressureModeOverride=1`. A missing GPU sample alone never triggers this change.
+
+Auto can switch once during an activation between Eco, Windows and Fast Sharp. After at least 20 usable intervals, a poor trial can yield to a previously measured mode scoring at least 12 points higher. For Fast Sharp to Eco the margin falls to five points when queue gaps average at least one per interval and at least a quarter of samples fall below 90% of target. Windows scaling with a missing counter can yield to a capture mode after 20 silent intervals. Glide does not introduce Display mode or change monitor timing mid-session. Automatic switches can briefly expose the source window.
+
+Memory stops and cleanup errors no longer exclude a mode. A scaler failure can still exclude one. A successful scored Observe run clears new automatic exclusions. Manual Avoid choices and older exclusions with unknown origin remain in place until reset. An unmeasurable mode keeps its older scores but yields to measurable options.
 
 ### Reading the counters
 

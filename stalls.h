@@ -48,7 +48,7 @@ struct StallLog
     bool slowGpuPoll = false, finished = false;
     ULONGLONG prevBytes = 0, prevTick = 0, lastWrite = 0;
     unsigned pressureSeconds = 0;
-    bool tightStart = false, heapCleaned = false;
+    bool tightStart = false, heapCleaned = false, pressureOverride = false;
     SYSTEMTIME opened{};
 
     void attachGame(HWND game, bool wantCounter)
@@ -272,6 +272,7 @@ struct StallLog
                    << "\nEcoWorkingSetMiB=" << captureResident.load()
                    << "\nEcoGpuLocalMiB=" << captureLocal.load() << "\nEcoGpuNonLocalMiB=" << captureShared.load()
                    << "\nMemoryTightAtStart=" << tightStart << "\nHeapOptimizeSucceeded=" << heapCleaned
+                   << "\nPressureModeOverride=" << pressureOverride
                    << "\nFallback=" << (captureMs.load() ? EcoPressure::name(requested.load()) : "none")
                    << "\nCapturePhaseMs=" << captureMs.load()
                    << "\nEnd=" << (reason ? reason : "active");

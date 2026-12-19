@@ -101,12 +101,15 @@ struct Arm
     double mean = 0;
     bool blocked = false;
     bool noSignal = false;
+    bool automaticBlock = false;
     void observe(double reward)
     {
         if (!std::isfinite(reward) || reward < 0 || reward > 1)
             return;
         runs = std::min(runs + 1, 10000);
         noSignal = false;
+        // A successful manual retest clears a scaler failure, never a user exclusion.
+        if (automaticBlock) blocked = automaticBlock = false;
         mean += (reward - mean) / std::min(runs, 6);
     }
 };
@@ -116,6 +119,17 @@ struct Arm
 struct Bandit
 {
     std::array<Arm, 6> modes{};
+    // Display must already be the user's selected mode. Don't start an
+    // expensive trial on a busy GPU or override an explicit exclusion.
+    int underPressure(int base, int choice, bool tight, bool busy) const
+    {
+        if ((!tight && !busy) || choice < 0 || choice == 3 || choice == 4) return choice;
+        auto eligible = [&](int i) { return !modes[i].blocked && !modes[i].noSignal; };
+        if (base == 3 && eligible(3)) return 3;
+        if (eligible(4) && (tight || choice == 1)) return 4;
+        if (choice == 1 && eligible(5)) return 5;
+        return choice;
+    }
     int choose(int base, bool explore) const
     {
         if (!modes[base].runs && !modes[base].blocked && !modes[base].noSignal)
@@ -166,7 +180,11 @@ struct Bandit
         {
             const auto &a = modes[i];
             if (i == current || a.blocked || a.noSignal) continue;
-            if (!blind && (!a.runs || a.mean < score.reward() + .12)) continue;
+            // Repeated queue waits justify switching Fast Sharp to a measured
+            // lighter mode even if the score difference is under 12 points.
+            const bool backlog = current == 1 && i == 5 && score.queued >= score.count &&
+                                 score.lowSamples * 4 >= score.count;
+            if (!blind && (!a.runs || a.mean < score.reward() + (backlog ? .05 : .12))) continue;
             if (best < 0 || a.mean > modes[best].mean) best = i;
         }
         return best;

@@ -1485,6 +1485,8 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
     }
 
     boost.releaseCursorClip();
+    // Cleanup failures and memory stops are not evidence that a mode is broken.
+    const bool interrupted = stalls.critical || (FAILED(failure) && (stopNow || !IsWindow(game)));
     if (!displaySession.restore())
         errorText = L"Check your desktop resolution and refresh rate. Windows could not restore the original mode.";
     else if (restoreDisplayWindow && !DisplaySession::restoreWindow(game, stalls.pid, original, originalClient))
@@ -1497,7 +1499,8 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                      original.bottom - original.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     monitored.store(nullptr);
     stalls.training.finish(SUCCEEDED(failure) && !stalls.critical && errorText.empty(),
-                           switchedToDwm.load(), stalls.directory);
+                           switchedToDwm.load(), stalls.directory,
+                           interrupted || (SUCCEEDED(failure) && !errorText.empty()));
     stalls.checkpoint(FAILED(failure) ? "scaler error" : stalls.critical ? "memory guard" : "stopped", failure);
     if (apartment)
         uninit_apartment();
@@ -1781,16 +1784,17 @@ void begin(HWND g, int rescue = -1)
         }
         // Avoid allocating capture surfaces only to tear them down seconds later.
         auto &t = log->training;
-        if (log->tightStart && t.enabled && learning == 2 && ecoGuard)
+        if (!test && rescue < 0 && t.enabled && learning == 2 && ecoGuard)
         {
-            const auto lean = scaleMode == ScaleMode::Display ? ScaleMode::Display : ScaleMode::Windows;
-            const auto &history = t.bandit.modes[int(lean)];
-            if (t.captures() && !history.blocked && !history.noSignal)
+            const bool busy = integrated && gpu.load() >= 95 && GetTickCount64() - lastGpuSample.load() <= 3500;
+            const int lean = t.bandit.underPressure(t.base, t.selected, log->tightStart, busy);
+            if (lean != t.selected)
             {
-                chosen = lean;
-                t.selected = int(chosen);
+                chosen = ScaleMode(lean);
+                t.selected = lean;
+                log->pressureOverride = true;
             }
-            if (!t.captures()) t.allowRescue = false;
+            if ((log->tightStart || log->pressureOverride) && !t.captures()) t.allowRescue = false;
         }
         // Keep measured runs on the explicitly selected backend.
         log->open(dir, chosen, adaptive, !test && ecoGuard && !benchmark && rescue < 0, telemetryAdapter.get());
@@ -1850,6 +1854,7 @@ void tuningMenu(HWND w)
         data.selected = lastChoice;
         data.load();
         data.bandit.modes[lastChoice].blocked = true;
+        data.bandit.modes[lastChoice].automaticBlock = false;
         statusLine = data.saveArm() ? L"Auto will avoid this mode. Reset learning to allow it again."
                                     : L"Could not update the local model.";
     }
@@ -1866,7 +1871,8 @@ void tuningMenu(HWND w)
             if (a.runs || a.blocked || a.noSignal)
                 body += wstring(modeName(i)) + L"     " + to_wstring(a.runs) + L" runs     " +
                         (a.runs ? to_wstring(lround(100 * a.mean)) + L"/100" : L"Unscored") +
-                        (a.blocked ? L"     Avoid" : a.noSignal ? L"     Counter unavailable" : L"") + L"\n";
+                        (a.automaticBlock ? L"     Scaler failed" : a.blocked ? L"     Avoid" :
+                         a.noSignal ? L"     Counter unavailable" : L"") + L"\n";
         }
         body += L"\nScores consider process rate, capture throughput when available, dips and output gaps. They do not measure "
                 L"displayed FPS, visual quality or input latency.\n\nLocal samples\n" +

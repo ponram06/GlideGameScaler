@@ -94,10 +94,10 @@ struct Training
         {
             wchar_t buf[64]{};
             GetPrivateProfileStringW(context.c_str(), modeName(i), L"", buf, 64, file.c_str());
-            int n, points, blocked, missing = 0;
-            if (swscanf_s(buf, L"%d,%d,%d,%d", &n, &points, &blocked, &missing) >= 3 && n >= 0 && n <= 10000 &&
+            int n, points, blocked, missing = 0, automatic = 0;
+            if (swscanf_s(buf, L"%d,%d,%d,%d,%d", &n, &points, &blocked, &missing, &automatic) >= 3 && n >= 0 && n <= 10000 &&
                 points >= 0 && points <= 10000 && (blocked == 0 || blocked == 1))
-                bandit.modes[i] = {n, points / 10000., blocked == 1, missing == 1};
+                bandit.modes[i] = {n, points / 10000., blocked == 1, missing == 1, blocked && automatic == 1};
         }
     }
 
@@ -106,7 +106,8 @@ struct Training
     {
         const auto &arm = bandit.modes[mode];
         wstring data = to_wstring(arm.runs) + L"," + to_wstring(lround(arm.mean * 10000)) +
-                       (arm.blocked ? L",1" : L",0") + (arm.noSignal ? L",1" : L",0");
+                       (arm.blocked ? L",1" : L",0") + (arm.noSignal ? L",1" : L",0") +
+                       (arm.automaticBlock ? L",1" : L",0");
         return WritePrivateProfileStringW(context.c_str(), modeName(mode), data.c_str(), file.c_str()) != FALSE;
     }
 
@@ -242,9 +243,9 @@ struct Training
         if (!valid) return false;
         if (!good)
         {
-            if (policy == 2)
+            if (policy == 2 && !arm.blocked)
             {
-                arm.blocked = true;
+                arm.blocked = arm.automaticBlock = true;
                 saveArm(mode);
             }
             return false;
@@ -267,13 +268,14 @@ struct Training
         return false;
     }
 
-    void finish(bool good, bool handoff, const fs::path &folder) noexcept
+    void finish(bool good, bool handoff, const fs::path &folder, bool interrupted = false) noexcept
     {
         try
         {
             lock_guard<mutex> lock(gate);
             closed = true;
             if (folder.empty() || !enabled) return;
+            if (interrupted) valid = false;
             // Score the two sides independently. A failed thumbnail does not
             // invalidate the measurements from the completed capture phase.
             bool saved = updateArm(selected, primary, good || handoff, handoff);
