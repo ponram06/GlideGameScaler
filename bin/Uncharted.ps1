@@ -2,7 +2,7 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
  [Parameter(Mandatory)][string]$GameFolder,
- [ValidateSet('Apply','Restore','Clarity','Smooth','RestoreVisuals')][string]$Action='Apply'
+ [ValidateSet('Apply','Restore','Clarity','Smooth','RestoreVisuals','Pace30','RestorePacing')][string]$Action='Apply'
 )
 $ErrorActionPreference='Stop'
 $root=(Get-Item -LiteralPath $GameFolder).FullName
@@ -39,7 +39,13 @@ if($visuals){
      ($text -notmatch '(?m)^FSR2=0\r?$' -or $text -notmatch '(?m)^DLSS=0\r?$' -or
       $text -notmatch '(?m)^HDRRendering=0\r?$')){throw 'These presets require SDR, FSR 2 off and DLSS off.'}
 }
-$restore=$Action -in 'Restore','RestoreVisuals'
+$pacing=$Action -in 'Pace30','RestorePacing'
+if($pacing){
+ $backup=$path+'.glide-pacing'
+ if($text -notmatch '(?m)^FPSLimit=[01]\r?$'){throw 'Unrecognized FPS limit. No changes written.'}
+ $values=[ordered]@{FPSLimit=1}
+}
+$restore=$Action -in 'Restore','RestoreVisuals','RestorePacing'
 if($restore){
  if(!(Test-Path -LiteralPath $backup -PathType Leaf)){throw 'Original configuration unavailable.'}
  $original=[IO.File]::ReadAllText($backup)

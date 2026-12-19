@@ -86,6 +86,17 @@ With the game closed, use the following commands from the Glide folder. Replace 
 
 This opt-in script backs up the original screeninfo.cfg alongside it as screeninfo.cfg.glide-original. Restore changes only the graphics preset and five quality fields, preserving later changes to brightness, resolution, render scale and other preferences. It refuses missing or duplicate entries and does not edit save files. The integer settings are version-dependent. Confirm the values in the Graphics menu after launch. Lower quality can make textures softer. No driver, power-plan or registry changes are needed for this profile.
 
+### Uncharted 4 frame pacing
+
+Close the game before using either command. **Pace30** changes only the native `FPSLimit` switch to 1 and saves the original in `screeninfo.cfg.glide-pacing`. **RestorePacing** restores that switch alone. Check the game's 30 FPS option if your build uses different settings.
+
+~~~powershell
+.\bin\Uncharted.ps1 -GameFolder 'D:\Games\Uncharted' -Action Pace30
+.\bin\Uncharted.ps1 -GameFolder 'D:\Games\Uncharted' -Action RestorePacing
+~~~
+
+In Display mode, when Uncharted 4 has both the limiter and V-Sync enabled, Glide checks for a compatible refresh rate divisible by 30. For example, 120 Hz gives four refresh intervals per 30 FPS frame. Glide keeps the same resolution and color depth, checks driver support and tries to restore the original display on exit. It won't drop below 90 Hz to find a match. The cap limits peaks and cannot raise a slow scene to 30 FPS. This mode uses a separate learning history and avoids adding untested capture work. The game setting persists when Glide is closed.
+
 ### Uncharted SDR image settings
 
 Use **Clarity** for an 80% render scale, or **Smooth** for 70% if the game slows down. Both set in-game brightness to 60 and enable V-Sync to address horizontal tearing. Moving from 70% to 80% increases the internal pixel count by about 31%. V-Sync may increase input latency. Leave FSR 2, DLSS and HDR off for these profiles. Check the Display menu after launch because game versions can interpret configuration values differently.
@@ -105,7 +116,7 @@ Look in `%LOCALAPPDATA%/GlideGameScaler`. Frame diagnostics are available for FS
 - **last-session.txt** gives local timestamps, source process ID, frame counts, last status, and an error or exit code if observed. A game exiting after the scaler stops can leave the exit code unobserved. An active status left after an interruption does not establish what crashed.
 - **MinAvailableMiB**, **PeakGameReadMiBps**, **OnBattery** (1 on battery, 0 on AC), **PowerChanges** and **GpuAtLeast95Samples** out of **GpuSamples** summarize pressure even in Display mode. These are periodic system observations. Repeated GPU readings can include the same sample, and the counts cannot identify an individual dropped frame.
 - **last-stalls.csv** stores gaps of 65 ms or more throughout the session. Glide writes batches roughly every 15 seconds and on stop. A crash can lose recent rows. Check StallLogError for missed writes.
-- **last-rates.csv** contains every sampled interval on normal completion with learning enabled. Check RatesSaved before associating this file with a run. ProcessCounterAvailable only describes the initial API query. ProcessSamples counts advancing readings. Final summary rates average sampled intervals after warmup.
+- **last-rates.csv** contains every sampled interval on normal completion with learning enabled. Check RatesSaved before associating this file with a run. ProcessCounterAvailable only describes the initial API query. ProcessSamples counts advancing readings. Final summary rates average sampled intervals after warmup. Below90PercentTarget and LongestLowSampleRun track low samples and the longest consecutive stretch. The score penalizes the third and later consecutive samples below 90% of target. ConfiguredSyncCap records the detected game setting and DisplayModeHz records the requested display mode after a successful switch.
 - **sessions/** retains completed diagnostics by local profile and start time. Auto recovery can produce two folders. Guard handoffs share a folder with separate mode IDs and AfterSwitch fields. These local files contain no screenshots or input events. They accumulate until you remove them.
 - **Fallback** records the handoff reason. **CapturePhaseMs** is the time from session start to handoff, or zero if no switch occurred. Frame counters freeze at handoff. Never divide those counts by total session duration to estimate FPS. Windows mode has no capture timestamps.
 - **EcoWorkingSetMiB** and **EcoGpuLocalMiB** show the last capture sample. Compare with **GlideWorkingSetMiB** and **GlideGpuLocalMiB** for the latest sample. GPU figures are Glide's DXGI segment usage on the primary adapter. Local and nonlocal segments are driver-defined. On integrated graphics these figures can overlap physical RAM. Do not add the counters. A negative value means unavailable.

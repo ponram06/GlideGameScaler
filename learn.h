@@ -34,6 +34,7 @@ struct Training
     mutex gate;
     bool enabled = false, closed = false, valid = true, counterReady = false, exhausted = false;
     int base = 0, selected = 0, target = 30, power = -1, policy = 0;
+    int syncedLimit = 0;
     fs::path file;
     wstring context;
     tune::Bandit bandit;
@@ -134,13 +135,15 @@ struct Training
                   to_wstring(r.right) + L"x" + to_wstring(r.bottom) + L"-" + to_wstring(display.dmPelsWidth) +
                   L"x" + to_wstring(display.dmPelsHeight) + L"@" + to_wstring(display.dmDisplayFrequency) +
                   (resizing ? L"-resize" : L"-fixed") + (guard ? L"-guard" : L"");
+        if (syncedLimit > 0)
+            context += L"-sync" + to_wstring(syncedLimit);
         enabled = setting && !path.empty();
         if (enabled)
         {
             rows.reserve(256);
             load();
             if (setting == 2)
-                selected = bandit.choose(base, true);
+                selected = nextMode();
             if (selected < 0)
             {
                 exhausted = true;
@@ -150,6 +153,14 @@ struct Training
             }
         }
         return ScaleMode(selected);
+    }
+
+    int nextMode() const
+    {
+        // A native cap in Display mode can leave the game GPU-bound even with
+        // no scaler running. Avoid adding untested capture work in that case.
+        bool direct = syncedLimit && base == int(ScaleMode::Display);
+        return bandit.choose(base, !direct);
     }
 
     bool captures() const { return selected != int(ScaleMode::Display) && selected != int(ScaleMode::Windows); }
@@ -210,6 +221,8 @@ struct Training
             ++part.invalid;
             if (!captureMode && process == 0 && s.last > 0)
                 s.add(0, target);
+            else
+                s.lowRun = 0;
         }
         else
             s.add(r.effective, target, pace);
@@ -277,7 +290,7 @@ struct Training
                 if (part.fallback) summary += L" (capture fallback)";
                 if (policy == 2)
                 {
-                    int next = bandit.choose(base, true);
+                    int next = nextMode();
                     if (next >= 0) summary += L"  •  Next: " + wstring(modeName(next));
                 }
             }

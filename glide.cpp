@@ -698,9 +698,10 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
             {
                 if (!haveOriginal || IsZoomed(game) || IsIconic(game))
                     throw hresult_error(E_FAIL, L"Use a non-maximized game window for Display mode.");
-                if (!displaySession.enter(game, cw, ch))
+                if (!displaySession.enter(game, cw, ch, stalls.training.syncedLimit))
                     throw hresult_error(E_FAIL, L"No matching display mode for this window size.");
                 restoreDisplayWindow = true;
+                stalls.displayRate = displaySession.targetHz;
                 outWidthNow = displaySession.targetW;
                 outHeightNow = displaySession.targetH;
                 RECT wr{};
@@ -1705,6 +1706,8 @@ void begin(HWND g, int rescue = -1)
         }
         bool benchmark = !!recorder.process;
         bool identified = !test && !pathName.empty() && !_wcsicmp(processPath(g).c_str(), pathName.c_str());
+        if (identified)
+            log->training.syncedLimit = syncedFrameLimit(pathName);
         log->attachGame(g, (identified && learning && !benchmark) || soak);
         auto chosen = scaleMode;
         if ((identified && learning && !benchmark) || soak || testRescue)

@@ -29,6 +29,7 @@ struct StallLog
     winrt::handle process;
     Training training;
     DWORD pid = 0;
+    atomic<int> displayRate{};
     atomic<int> readRate{-1}, workingSet{-1};
     // Aggregate whole-session samples even in capture-free Display mode.
     atomic<int> minAvailable{-1}, peakReads{-1}, onBattery{-1}, samples{}, saturated{}, powerChanges{};
@@ -80,7 +81,7 @@ struct StallLog
             archive = dir / L"sessions" / (training.enabled ? training.file.stem() : fs::path(L"manual")) / name;
         }
         mode = selected;
-        slowGpuPoll = mode == ScaleMode::Eco && !resize;
+        slowGpuPoll = mode == ScaleMode::Display || (mode == ScaleMode::Eco && !resize);
     }
 
     // Only called by the telemetry thread. Brief dips do not stop scaling.
@@ -263,6 +264,8 @@ struct StallLog
                    << "\nLastEffectiveRateTenths=" << training.rateTenths.load()
                    << "\nStallLogError=" << int(logError || logged != total)
                    << "\nSessionDurationMs=" << (tick - openedTick)
+                   << "\nConfiguredSyncCap=" << training.syncedLimit
+                   << "\nDisplayModeHz=" << displayRate.load()
                    << "\nGlideWorkingSetMiB=" << glideResident.load()
                    << "\nGlideGpuLocalMiB=" << glideLocal.load() << "\nGlideGpuNonLocalMiB=" << glideShared.load()
                    << "\nEcoWorkingSetMiB=" << captureResident.load()
@@ -276,6 +279,8 @@ struct StallLog
                     status << fixed << setprecision(2)
                            << '\n' << prefix << "CaptureFallbackSamples=" << p.fallback
                            << '\n' << prefix << "SubmitGaps65=" << p.score.gaps
+                           << '\n' << prefix << "Below90PercentTarget=" << p.score.lowSamples
+                           << '\n' << prefix << "LongestLowSampleRun=" << p.score.longestLow
                            << '\n' << prefix << "QueueGaps=" << p.score.queued;
                     if (p.processCount)
                         status << '\n' << prefix << "ProcessFPS=" << p.processTotal / p.processCount;

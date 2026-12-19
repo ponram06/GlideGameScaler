@@ -1,4 +1,26 @@
 #pragma once
+#include <filesystem>
+#include <fstream>
+
+// A Glide target alone is not a game limiter.
+inline int syncedFrameLimit(const std::filesystem::path &exe)
+{
+    auto name = exe.filename().wstring();
+    if (_wcsicmp(name.c_str(), L"u4.exe") && _wcsicmp(name.c_str(), L"u4-l.exe")) return 0;
+    auto file = exe.parent_path() / L"Uncharted4_data" / L"screeninfo.cfg";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(file, ec) || std::filesystem::file_size(file, ec) > 65536 || ec)
+        return 0;
+    std::ifstream input(file);
+    std::string line;
+    int limit = 0, sync = 0;
+    while (std::getline(input, line))
+    {
+        if (line.starts_with("FPSLimit=")) limit += line == "FPSLimit=1" ? 1 : 2;
+        if (line.starts_with("VSync=")) sync += line == "VSync=1" ? 1 : 2;
+    }
+    return input.eof() && limit == 1 && sync == 1 ? 30 : 0;
+}
 
 // Native display mode matching and best-effort restoration.
 struct DisplaySession
@@ -51,7 +73,31 @@ struct DisplaySession
         return found;
     }
 
-    bool enter(HWND game, int gameW, int gameH)
+    static bool betterCadence(const DEVMODEW &base, const DEVMODEW &candidate, int cap, int selectedHz)
+    {
+        const int hz = int(candidate.dmDisplayFrequency);
+        return cap > 0 && base.dmDisplayFrequency % cap != 0 && hz >= 90 && hz % cap == 0 &&
+               hz <= int(base.dmDisplayFrequency) && hz > selectedHz &&
+               candidate.dmPelsWidth == base.dmPelsWidth && candidate.dmPelsHeight == base.dmPelsHeight &&
+               candidate.dmBitsPerPel == base.dmBitsPerPel && !(candidate.dmDisplayFlags & DM_INTERLACED);
+    }
+
+    // Check an exact cadence at the same size and color depth before switching.
+    static void matchCadence(const wchar_t *device, DEVMODEW &best, int cap)
+    {
+        if (cap <= 0 || best.dmDisplayFrequency % cap == 0) return;
+        DEVMODEW candidate{}, pick{};
+        candidate.dmSize = sizeof(candidate);
+        for (DWORD i = 0; EnumDisplaySettingsW(device, i, &candidate); ++i)
+            if (betterCadence(best, candidate, cap, int(pick.dmDisplayFrequency)))
+                pick = candidate;
+        if (!pick.dmDisplayFrequency) return;
+        pick.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+        if (ChangeDisplaySettingsExW(device, &pick, nullptr, CDS_TEST, nullptr) == DISP_CHANGE_SUCCESSFUL)
+            best = pick;
+    }
+
+    bool enter(HWND game, int gameW, int gameH, int cap)
     {
         if (!restore())
             return false;
@@ -65,6 +111,8 @@ struct DisplaySession
         DEVMODEW best{};
         if (!findBestMode(deviceName, gameW, gameH, int(original.dmDisplayFrequency), best))
             return false;
+        const auto normal = best;
+        matchCadence(d, best, cap);
         if (best.dmPelsWidth == original.dmPelsWidth && best.dmPelsHeight == original.dmPelsHeight &&
             best.dmDisplayFrequency == original.dmDisplayFrequency)
         {
@@ -76,7 +124,13 @@ struct DisplaySession
         }
         best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
         if (ChangeDisplaySettingsExW(d, &best, nullptr, CDS_FULLSCREEN, nullptr) != DISP_CHANGE_SUCCESSFUL)
-            return false;
+        {
+            if (normal.dmDisplayFrequency == best.dmDisplayFrequency) return false;
+            best = normal;
+            best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+            if (ChangeDisplaySettingsExW(d, &best, nullptr, CDS_FULLSCREEN, nullptr) != DISP_CHANGE_SUCCESSFUL)
+                return false;
+        }
         active = true;
         targetW = int(best.dmPelsWidth);
         targetH = int(best.dmPelsHeight);

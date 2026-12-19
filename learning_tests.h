@@ -46,6 +46,37 @@ inline int testLearning(const fs::path &dir)
         idle.add(0, 30);
     }
     VERIFY(steady.usable() && !idle.usable() && steady.reward() > uneven.reward() && uneven.dips == 10);
+    Score sustained, scattered;
+    for (int i = 0; i < 30; ++i)
+    {
+        sustained.add(i < 10 ? 24 : 30, 30);
+        scattered.add(i % 3 == 0 ? 24 : 30, 30);
+    }
+    VERIFY(sustained.lowSamples == 10 && sustained.longestLow == 10);
+    VERIFY(scattered.longestLow == 1 && sustained.reward() < scattered.reward());
+    auto cfg = dir / L"Uncharted4_data" / L"screeninfo.cfg";
+    fs::create_directories(cfg.parent_path());
+    ofstream(cfg) << "VSync=1\nFPSLimit=1\n";
+    VERIFY(syncedFrameLimit(dir / "u4.exe") == 30);
+    VERIFY(!syncedFrameLimit(dir / "other.exe"));
+    ofstream(cfg) << "VSync=0\nFPSLimit=1\n";
+    VERIFY(!syncedFrameLimit(dir / "u4.exe"));
+    ofstream(cfg) << "VSync=1\nFPSLimit=0\n";
+    VERIFY(!syncedFrameLimit(dir / "u4.exe"));
+    DEVMODEW desktop{}, candidate{};
+    desktop.dmDisplayFrequency = 144;
+    desktop.dmPelsWidth = 1280;
+    desktop.dmPelsHeight = 720;
+    desktop.dmBitsPerPel = 32;
+    candidate = desktop;
+    candidate.dmDisplayFrequency = 120;
+    VERIFY(DisplaySession::betterCadence(desktop, candidate, 30, 0));
+    VERIFY(!DisplaySession::betterCadence(desktop, candidate, 0, 0));
+    candidate.dmPelsWidth = 1024;
+    VERIFY(!DisplaySession::betterCadence(desktop, candidate, 30, 0));
+    candidate.dmPelsWidth = 1280;
+    candidate.dmDisplayFrequency = 60;
+    VERIFY(!DisplaySession::betterCadence(desktop, candidate, 30, 0));
     Pressure stress;
     VERIFY(!stress.update(22, 30, 100, 2000));
     VERIFY(!stress.update(22, 30, 100, 2000));
@@ -96,6 +127,9 @@ inline int testLearning(const fs::path &dir)
     replay.file = trial.file;
     replay.load();
     VERIFY(replay.bandit.choose(3, true) == 5);
+    replay.base = 3;
+    replay.syncedLimit = 30;
+    VERIFY(replay.nextMode() == 3);
     Training other;
     other.context = L"fixture-battery";
     other.file = t.file;

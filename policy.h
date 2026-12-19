@@ -63,6 +63,7 @@ struct Score
 {
     unsigned count = 0, dips = 0, idle = 0, zeroStreak = 0;
     unsigned gaps = 0, queued = 0;
+    unsigned lowSamples = 0, lowRun = 0, longestLow = 0;
     double total = 0, utility = 0, last = -1;
     void add(double rate, int target, Pace pace = {})
     {
@@ -72,16 +73,20 @@ struct Score
         if (zeroStreak > 1)
         {
             ++idle;
+            lowRun = 0;
             last = -1;
             return;
         }
         double fraction = std::min(1.0, rate / target);
+        lowRun = fraction < .90 ? lowRun + 1 : 0;
+        lowSamples += lowRun > 0;
+        longestLow = std::max(longestLow, lowRun);
         const bool dip = last > 0 && rate < 0.65 * std::min(last, double(target));
         dips += dip;
         gaps += pace.gaps;
         queued += pace.queued;
         utility += std::max(0.0, fraction - (dip ? 0.35 : 0.0) - (fraction < 0.8 ? 0.12 : 0.0)
-                                  - pace.penalty());
+                                  - pace.penalty() - (lowRun >= 3 ? .12 : 0.0));
         total += rate;
         ++count;
         last = rate;
