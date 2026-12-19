@@ -23,6 +23,7 @@ struct StallLog
     fs::path directory;
     ScaleMode mode{};
     winrt::handle process;
+    Training training;
     DWORD pid = 0;
     atomic<int> readRate{-1}, workingSet{-1};
     // Aggregate whole-session samples even in capture-free Display mode.
@@ -42,7 +43,16 @@ struct StallLog
     unsigned pressureSeconds = 0;
     SYSTEMTIME opened{};
 
-    void open(HWND game, const fs::path &dir, ScaleMode selected, bool resize, bool protect, IDXGIAdapter3 *gpuAdapter)
+    void attachGame(HWND game, bool wantCounter)
+    {
+        GetWindowThreadProcessId(game, &pid);
+        if (pid && wantCounter)
+            process.attach(OpenProcess(PROCESS_QUERY_INFORMATION | SYNCHRONIZE, FALSE, pid));
+        if (pid && !process)
+            process.attach(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+    }
+
+    void open(const fs::path &dir, ScaleMode selected, bool resize, bool protect, IDXGIAdapter3 *gpuAdapter)
     {
         GetLocalTime(&opened);
         openedTick = GetTickCount64();
@@ -52,9 +62,6 @@ struct StallLog
         directory = dir;
         mode = selected;
         slowGpuPoll = mode == ScaleMode::Eco && !resize;
-        GetWindowThreadProcessId(game, &pid);
-        if (pid)
-            process.attach(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
     }
 
     // Only called by the telemetry thread. Brief dips do not stop scaling.
@@ -111,6 +118,7 @@ struct StallLog
             if (gpu >= 95)
                 ++saturated;
         }
+        training.poll(process.get(), gpu.load(), physical, readRate.load(), onBattery.load(), captureMs.load() != 0);
         const bool danger = (physical >= 0 && physical < 320) || (commit >= 0 && commit < 512);
         pressureSeconds = danger ? pressureSeconds + 1 : 0;
         if (pressureSeconds >= 3)
@@ -227,6 +235,8 @@ struct StallLog
                    << "\nMinAvailableMiB=" << minAvailable.load() << "\nPeakGameReadMiBps=" << peakReads.load()
                    << "\nOnBattery=" << onBattery.load() << "\nPowerChanges=" << powerChanges.load()
                    << "\nGpuSamples=" << samples.load() << "\nGpuAtLeast95Samples=" << saturated.load()
+                   << "\nProcessCounterAvailable=" << int(training.counterReady)
+                   << "\nLastProcessRateTenths=" << training.rateTenths.load()
                    << "\nGlideWorkingSetMiB=" << glideResident.load()
                    << "\nGlideGpuLocalMiB=" << glideLocal.load() << "\nGlideGpuNonLocalMiB=" << glideShared.load()
                    << "\nEcoWorkingSetMiB=" << captureResident.load()

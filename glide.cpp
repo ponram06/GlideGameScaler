@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <d3d11_1.h>
+#include <d3dkmthk.h>
 #include <d3dcompiler.h>
 #include <dcomp.h>
 #include <dwmapi.h>
@@ -110,9 +111,16 @@ ScaleMode scaleMode = ScaleMode::FSR1;
 int defaultTargetFps() { return !integrated && displayHz >= 110 ? 36 : 30; }
 bool adaptive = false, sceneryBoost = true, antiShimmer = true, gameBoost = true, showHud = true, autoWatch = false;
 int sharpLevel = 1, targetFps = 36;
+int learning = 1;
 
 #include <iomanip>
+#include "learn.h"
+#include "learning_tests.h"
 #include "stalls.h"
+shared_ptr<StallLog> lastRun;
+wstring lastContext;
+fs::path lastModel;
+int lastChoice = -1;
 #include "profiles.h"
 #include "recorder.h"
 #include "ui.h"
@@ -539,7 +547,8 @@ struct HudRenderer
     }
 };
 
-void mirror(HWND game, HWND out, int W, int H, BoostGuard &boost, StallLog &log)
+template<class Fit>
+void mirror(HWND game, HWND out, int W, int H, BoostGuard &boost, StallLog &log, bool resize, Fit &fit)
 {
     struct Thumbnail
     {
@@ -552,6 +561,8 @@ void mirror(HWND game, HWND out, int W, int H, BoostGuard &boost, StallLog &log)
     } thumb;
     check_hresult(DwmRegisterThumbnail(out, game, &thumb.handle));
     int oldW = 0, oldH = 0;
+    auto lastAdjust = GetTickCount64(), lastCheck = lastAdjust;
+    int recovery = 0;
     while (!stopNow && IsWindow(game) && !IsIconic(game) && (test || GetForegroundWindow() == game))
     {
         if (!test && log.critical)
@@ -588,6 +599,23 @@ void mirror(HWND game, HWND out, int W, int H, BoostGuard &boost, StallLog &log)
             check_hresult(DwmFlush());
         }
         boost.updateCursorClip(game, W, H, gameBoost);
+        const auto now = GetTickCount64();
+        if (resize && log.training.enabled && now - lastCheck >= 1000)
+        {
+            lastCheck = now;
+            const int load = gpu.load(), rate = log.training.rateTenths.load();
+            recovery = rate > log.training.target * 12 && load >= 0 && load < 78 && availableMB >= 1536 ?
+                       recovery + 1 : 0;
+            if (now - lastAdjust >= 10000 && (log.training.light || recovery >= 5))
+            {
+                if (log.training.light)
+                    fit(0.90);
+                else if (oldW * 1.08 <= min(W, integrated ? 1280 : 1600))
+                    fit(1.08);
+                lastAdjust = now;
+                recovery = 0;
+            }
+        }
         checkTestOutput(out);
         // DWM controls frame updates. Only poll for changes to focus, size and cursor state.
         MsgWaitForMultipleObjectsEx(0, nullptr, 40, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -625,12 +653,16 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
             m.top = 0;
         }
 
+        bool resizeRefused = false;
         auto fit = [&](double factor) {
+            if (resizeRefused || !haveOriginal)
+                return false;
             RECT c = clientRectScreen(game), r{};
             GetWindowRect(game, &r);
             int w = int((c.right - c.left) * factor / 2) * 2;
             int h = int((c.bottom - c.top) * factor / 2) * 2;
-            if (w < 896 || h < 504 || !(GetWindowLong(game, GWL_STYLE) & WS_THICKFRAME) || IsZoomed(game))
+            if (w < 896 || h < 504 || w > originalClient.right || h > originalClient.bottom ||
+                !(GetWindowLong(game, GWL_STYLE) & WS_THICKFRAME) || IsZoomed(game))
                 return false;
             int x = w + r.right - r.left - c.right + c.left;
             int y = h + r.bottom - r.top - c.bottom + c.top;
@@ -644,9 +676,12 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 if (now.right - now.left != c.right - c.left || now.bottom - now.top != c.bottom - c.top)
                     break;
             }
+            RECT actual = clientRectScreen(game);
+            resizeRefused = actual.right - actual.left == c.right - c.left &&
+                            actual.bottom - actual.top == c.bottom - c.top;
             GetWindowRect(game, &expected);
             changed = true;
-            return true;
+            return !resizeRefused;
         };
 
         RECT start = clientRectScreen(game);
@@ -664,7 +699,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 L"Glide output", WS_POPUP, m.left, m.top, W, H, nullptr, nullptr, GetModuleHandle(nullptr), nullptr);
             if (!out || !SetLayeredWindowAttributes(out, 0, 255, LWA_ALPHA))
                 throw_last_error();
-            mirror(game, out, W, H, boost, stalls);
+            mirror(game, out, W, H, boost, stalls, resize && mode == ScaleMode::Windows, fit);
         };
 
         if (mode == ScaleMode::Display)
@@ -1067,7 +1102,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 if (resize && now - tick >= 1000.0)
                 {
                     tick = now;
-                    high = (period > targetMs * 1.12 && gpu >= 88 && dt < 100) ? high + 1 : 0;
+                    high = ((period > targetMs * 1.12 || stalls.training.light) && gpu >= 88 && dt < 100) ? high + 1 : 0;
                     low = (period < targetMs * 0.80 && gpu >= 0 && gpu < 78 && availableMB >= 1536) ? low + 1 : 0;
                     if (now - adjust >= 5000.0 && (high >= 3 || low >= 5))
                     {
@@ -1227,7 +1262,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 {
                     const bool strained =
                         (availableMB >= 0 && availableMB < 1024) || (gpu >= 95 && period > targetMs * 1.15);
-                    if (dt > 100 || period > 62 || strained)
+                    if (dt > 100 || period > 62 || strained || stalls.training.light)
                     {
                         lightFallback = true;
                         recoverAfter = now + 1800;
@@ -1458,6 +1493,8 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
         SetWindowPos(game, nullptr, original.left, original.top, original.right - original.left,
                      original.bottom - original.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     monitored.store(nullptr);
+    stalls.training.finish(SUCCEEDED(failure) && !stalls.critical && errorText.empty(),
+                           switchedToDwm.load(), stalls.directory);
     stalls.checkpoint(FAILED(failure) ? "scaler error" : stalls.critical ? "memory guard" : "stopped", failure);
     if (apartment)
         uninit_apartment();
@@ -1617,6 +1654,18 @@ void browse(bool folder)
     }
 }
 
+wstring processPath(HWND game)
+{
+    DWORD id = 0;
+    GetWindowThreadProcessId(game, &id);
+    winrt::handle p{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id)};
+    wchar_t buf[32768];
+    DWORD length = std::size(buf);
+    if (!p || !QueryFullProcessImageNameW(p.get(), 0, buf, &length))
+        return {};
+    return wstring(buf, length);
+}
+
 void begin(HWND g)
 {
     armUntil = 0;
@@ -1637,17 +1686,40 @@ void begin(HWND g)
     try
     {
         auto log = make_shared<StallLog>();
+        lastRun = log;
         auto dir = test ? fs::path{} : gameLibrary.file.parent_path();
         if (soak || testGuard)
         {
             dir = home / "runs" / (soak ? "self-test" : "guard-test");
             fs::create_directories(dir);
         }
-        // An explicit benchmark must measure its selected backend from start to finish.
-        log->open(g, dir, scaleMode, adaptive, !test && ecoGuard && !recorder.process, telemetryAdapter.get());
+        bool benchmark = !!recorder.process;
+        bool identified = !test && !pathName.empty() && !_wcsicmp(processPath(g).c_str(), pathName.c_str());
+        log->attachGame(g, (identified && learning && !benchmark) || soak);
+        auto chosen = scaleMode;
+        if ((identified && learning && !benchmark) || soak)
+        {
+            try
+            {
+                auto path = !dir.empty() && !test ? modelFile(dir, gameLibrary.key()) : fs::path{};
+                chosen = log->training.start(g, log->process.get(), path, test ? 0 : learning, scaleMode,
+                                             targetFps, adaptive, ecoGuard);
+            }
+            catch (...) { log->training.enabled = false; }
+        }
+        if (log->training.exhausted)
+        {
+            statusLine = log->training.summary;
+            active = false;
+            lastRun.reset();
+            InvalidateRect(panel, nullptr, FALSE);
+            manualPauseUntilSwitch = true;
+            return;
+        }
+        // Keep measured runs on the explicitly selected backend.
+        log->open(dir, chosen, adaptive, !test && ecoGuard && !benchmark, telemetryAdapter.get());
         monitored.store(log);
-        worker =
-            thread(run, g, scaleMode, adaptive, sceneryBoost, antiShimmer, sharpLevel, targetFps, gameBoost, showHud);
+        worker = thread(run, g, chosen, adaptive, sceneryBoost, antiShimmer, sharpLevel, targetFps, gameBoost, showHud);
     }
     catch (...)
     {
@@ -1657,6 +1729,81 @@ void begin(HWND g)
         statusLine = L"Could not allocate the scaler. Close unused apps and retry.";
         if (test)
             DestroyWindow(panel);
+    }
+}
+
+void tuningMenu(HWND w)
+{
+    if (pathName.empty() || gameLibrary.file.empty())
+    {
+        statusLine = L"Select a game to set its learning preferences.";
+        return;
+    }
+    auto model = modelFile(gameLibrary.file.parent_path(), gameLibrary.key());
+    bool haveLast = model == lastModel && lastChoice >= 0 && !lastContext.empty();
+    HMENU menu = CreatePopupMenu();
+    const wchar_t *options[] = {L"Off — use my settings", L"Observe — learn with my selected mode",
+                                L"Auto — compare modes across sessions"};
+    for (int i = 0; i < 3; ++i)
+        AppendMenu(menu, MF_STRING | (learning == i ? MF_CHECKED : 0), 1 + i, options[i]);
+    AppendMenu(menu, MF_SEPARATOR, 0, nullptr);
+    if (haveLast)
+    {
+        wstring avoid = wstring(L"Avoid ") + modeName(lastChoice) + L" in Auto for this setup";
+        AppendMenu(menu, MF_STRING, 4, avoid.c_str());
+        AppendMenu(menu, MF_STRING, 5, L"Last session details");
+    }
+    AppendMenu(menu, MF_STRING, 6, L"Reset this game's learning...");
+    POINT pt;
+    GetCursorPos(&pt);
+    int command = TrackPopupMenu(menu, TPM_RETURNCMD, pt.x, pt.y, 0, w, nullptr);
+    DestroyMenu(menu);
+    if (command >= 1 && command <= 3)
+    {
+        learning = command - 1;
+        gameLibrary.save();
+        statusLine = learning == 2 ? L"Auto tries Eco, Windows or Fast Sharp between runs. Observe locks your mode."
+                   : learning ? L"Observe uses your mode. Play for at least 25 seconds, then stop with F8."
+                              : L"Learning is off. The existing safety guards remain active.";
+    }
+    if (command == 4 && haveLast)
+    {
+        Training data;
+        data.context = lastContext;
+        data.file = model;
+        data.selected = lastChoice;
+        data.load();
+        data.bandit.modes[lastChoice].blocked = true;
+        statusLine = data.saveArm() ? L"Auto will avoid this mode. Reset learning to allow it again."
+                                    : L"Could not update the local model.";
+    }
+    if (command == 5 && haveLast)
+    {
+        Training data;
+        data.context = lastContext;
+        data.file = model;
+        data.load();
+        wstring body = L"Last mode: " + wstring(modeName(lastChoice)) + L"\n\n";
+        for (int i = 0; i < 6; ++i)
+        {
+            auto &a = data.bandit.modes[i];
+            if (a.runs || a.blocked)
+                body += wstring(modeName(i)) + L"     " + to_wstring(a.runs) + L" runs     " +
+                        to_wstring(lround(100 * a.mean)) + L"/100" + (a.blocked ? L"     Avoid" : L"") + L"\n";
+        }
+        body += L"\nScores reflect process frame rate versus target and sharp rate drops. They do not measure "
+                L"displayed FPS, visual quality or input latency.\n\nLocal samples\n" +
+                (model.parent_path() / L"last-rates.csv").wstring();
+        MessageBox(w, body.c_str(), L"Local learning for the last setup", MB_OK | MB_ICONINFORMATION);
+    }
+    if (command == 6 && MessageBox(w, L"Forget all learned scores for this game? Your settings stay unchanged.",
+                                    L"Reset learning", MB_YESNO | MB_DEFBUTTON2) == IDYES)
+    {
+        error_code ec;
+        fs::remove(model, ec);
+        if (!ec && lastModel == model)
+            lastChoice = -1;
+        statusLine = ec ? L"Could not reset this profile." : L"This game's learning history has been reset.";
     }
 }
 
@@ -1802,6 +1949,9 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             gameLibrary.autoTune(pathName);
             statusLine = L"Auto Tune applied a hardware preset. Verify performance in your game.";
             break;
+        case HIT_LEARN:
+            tuningMenu(w);
+            break;
         case HIT_TRAY:
             toggleTray(w, true);
             return 0;
@@ -1906,6 +2056,8 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             if (id >= HIT_MODE_BASE && id <= HIT_MODE_BASE + 5)
             {
                 scaleMode = ScaleMode(id - HIT_MODE_BASE);
+                if (learning == 2)
+                    learning = 1; // Explicit mode selection overrides automated choices.
                 gameLibrary.save();
                 statusLine = scaleMode == ScaleMode::Flow ? L"Motion Flow active when GPU < 88%."
                                                           : L"Mode selected. Focus game and press F8.";
@@ -1940,8 +2092,11 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         }
         if (test && a == 4)
         {
+            // Wait for the panel to own the test point before overlaying it.
+            if (WindowFromPoint({400, 296}) != w)
+                return 0;
             KillTimer(w, 4);
-            baselineHit = WindowFromPoint({400, 296});
+            baselineHit = w;
             begin(w);
             return 0;
         }
@@ -1982,6 +2137,13 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
                 (!testPixels || !testHit || !overlayHit || (needFrames && frames < 5) || (needFlow && mixed < 1)))
                 return 0;
             stopNow = true;
+            if (a == 7 && !active)
+            {
+                wofstream log(home / L"test.log");
+                log << L"Test panel did not own the click-through point before capture. Visible "
+                    << IsWindowVisible(w) << L", minimized " << IsIconic(w) << endl;
+                DestroyWindow(w);
+            }
             return 0;
         }
         if (test && a == 6)
@@ -2048,26 +2210,43 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             statusLine = L"Focus the game first, then press F8.";
             return 0;
         }
+        // F8 can be used without the launcher. Do not train one game's
+        // profile on a different foreground process.
+        auto actual = processPath(g);
+        if (!actual.empty() && _wcsicmp(actual.c_str(), pathName.c_str()) && !recorder.process)
+            choose(actual);
         begin(g);
         return 0;
     }
     case doneMsg:
         worker.join();
         active = false;
+        lastChoice = -1;
+        if (lastRun && lastRun->training.enabled)
+        {
+            lastModel = lastRun->training.file;
+            lastContext = lastRun->training.context;
+            lastChoice = lastRun->training.selected;
+        }
         if (!errorText.empty())
         {
             manualPauseUntilSwitch = true;
             statusLine = errorText;
         }
         else if (switchedToDwm)
-            statusLine = L"Eco switched to Windows scaling under pressure. F8 starts Eco again.";
-        else if (scaleMode == ScaleMode::Windows)
+            statusLine = L"Eco switched to Windows under pressure. Mixed session excluded from learning.";
+        else if (lastRun && !lastRun->training.summary.empty())
+            statusLine = lastRun->training.summary;
+        else if (!test && learning && lastRun && lastRun->training.policy && !lastRun->training.counterReady)
+            statusLine = L"Scaling stopped. Windows frame counters unavailable for this game. No score saved.";
+        else if (lastRun && lastRun->mode == ScaleMode::Windows)
             statusLine = L"Windows scaling stopped.";
-        else if (scaleMode == ScaleMode::Display)
+        else if (lastRun && lastRun->mode == ScaleMode::Display)
             statusLine = L"Native display mode restored.";
         else
             statusLine = L"Stopped   /   " + to_wstring(frames) + L" source, " + to_wstring(mixed) + L" flow, " +
                          to_wstring(skipped) + L" stale skipped";
+        lastRun.reset();
         if (!inTray)
             InvalidateRect(w, nullptr, FALSE);
         if (test)
@@ -2140,6 +2319,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     wstring argStr = (argc > 1 && argv[1]) ? argv[1] : L"";
+    if (argStr == L"--test-learning")
+    {
+        if (argv)
+            LocalFree(argv);
+        const auto path = home / "runs" / ("policy-test-" + to_string(GetCurrentProcessId()) + "-" +
+                                            to_string(GetTickCount64()));
+        int result = 1;
+        try { result = testLearning(path); } catch (...) {}
+        uninit_apartment();
+        return result;
+    }
     soak = argStr == L"--test-soak";
     testGuard = argStr == L"--test-guard";
     if (argStr == L"--test-eco" || soak || testGuard)
@@ -2247,10 +2437,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
         uninit_apartment();
         return 2;
     }
-    if (test)
-    {
-        SetWindowPos(panel, HWND_TOPMOST, 150, 40, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-    }
     BOOL dark = TRUE;
     DwmSetWindowAttribute(panel, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
     DWORD corner = 2; // DWMWCP_ROUND
@@ -2260,6 +2446,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     if (!test && !shortcut)
         statusLine = L"F8 hotkey busy (close older Glide or use Start scaling).";
     ShowWindow(panel, test ? SW_SHOWNOACTIVATE : SW_SHOW);
+    if (test)
+        SetWindowPos(panel, HWND_TOPMOST, 150, 40, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     UpdateWindow(panel);
     SetTimer(panel, 1, 800, nullptr);
 

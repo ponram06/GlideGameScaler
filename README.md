@@ -11,13 +11,33 @@ Glide is a native Windows 11 x64 scaler for smaller, windowed SDR games. It runs
 
 A lower internal resolution reduces rendering work. External scaling also consumes resources and cannot guarantee an FPS target. Software cannot reconstruct missing detail perfectly. Compare the same checkpoint at the same settings with scaling off before judging changes.
 
+## Offline learning
+
+Press **F8** in a windowed game. Glide looks up the foreground executable and loads its profile, even if you launched the game from a different store. Pick the actual game process through **Running** if a launcher starts another EXE. The generic tuner leaves game files and shader caches alone.
+
+Use the **Learning** menu beside Adaptive window size.
+
+| Setting | Behavior |
+| --- | --- |
+| **Observe** (default) | Keep the selected mode and score eligible sessions. Try different modes manually to compare them. |
+| **Auto** | Start with the selected mode. Across later activations, compare it with Eco, Windows and Fast Sharp. No automatic trials of Display, Flow or FSR unless explicitly selected as the starting mode. |
+| **Off** | Disable the process frame sampler and learning. Existing resource guards still work. |
+
+Play the same section for at least 30 seconds per trial, then press F8 to stop. Open **Learning → Last session details** after stopping. Choose **Avoid** if a mode looks poor or feels delayed despite a good score. **Reset** forgets only that game's learning. Clicking a mode manually returns Auto to Observe. If every candidate is excluded, select a mode manually or reset learning.
+
+This is a small native contextual bandit. No model downloads, network calls or GPU inference are required. Per-game tables in `%LOCALAPPDATA%/GlideGameScaler/learn-Game*.ini` separate GPU name, power source, source and desktop sizes, desktop refresh, target, adaptive sizing and Eco Guard. A score rewards meeting the target and penalizes sustained shortfalls and sharp second-to-second drops. It gives no extra credit for exceeding the target. The model updates a running mean with more weight on recent sessions, tries untested modes and uses an uncertainty bonus among close candidates. It stops exploring when a mode scores at least 95/100. A failed Auto run or Eco handoff excludes that candidate for this setup. The selected profile stays unchanged.
+
+**Measurement limits.** Where available, Glide samples the game's Windows graphics process frame counter about once per second. It may include multiple surfaces or menus, may undercount on some presentation paths, and cannot measure individual frame times, displayed FPS or input lag. It does not count frames produced by Glide. The sampler skips startup and rejects implausible counter deltas. A score requires at least 20 usable intervals, no change of power source and no backend switch. Automatic trials require access to the counter. If unavailable, Glide uses the selected mode. Built-in benchmark runs bypass learning. Use PresentMon for frame-time analysis.
+
+The last sampled run writes up to 180 intervals to `last-rates.csv` beside the profiles. The file contains no keyboard events, images or game paths. An unsampled run can leave an earlier file in place. Check `ProcessCounterAvailable` in `last-session.txt`. Learning cannot identify game scenes, shader compilation or an in-game preset change. Reset the model after major graphics or driver changes.
+
 ## Eco Guard
 
 Eco Guard defaults to on for integrated GPUs. Click **Eco Guard** in Eco mode to save a different preference per game. Glide releases its panel, font and image resources when scaling starts.
 
 If Glide waits at least 65 ms for its output queue twice per sample interval while GPU load is at least 95% for three consecutive samples, it releases the capture pool and Direct3D resources and continues with a Windows thumbnail. The same switch occurs after three samples below 768 MiB available RAM or 1 GiB of commit headroom. Samples are about a second apart. The GPU reading may be up to 4.5 seconds old. This can reduce the scaler's resource use. A game that already saturates the GPU may still stutter.
 
-The switch may briefly expose the source window. Windows scaling has different presentation timing, can feel worse for shooting, and does not support adaptive resizing. If that happens, stop with **F8**, turn **Eco Guard** off and restart Eco. Glide only tries the switch once per activation. Starting scaling while the built-in recorder is running keeps the selected mode fixed for comparison.
+The switch may briefly expose the source window. Windows scaling has different presentation timing and can feel worse for shooting. If that happens, stop with **F8**, turn **Eco Guard** off and restart Eco. Glide only tries the switch once per activation. Starting scaling while the built-in recorder is running keeps the selected mode fixed for comparison.
 
 ## Modes
 
@@ -30,7 +50,9 @@ The switch may briefly expose the source window. Windows scaling has different p
 | **Windows** | DWM thumbnail scaling. Useful if capture fails. No separate output swap chain to measure. |
 | **Display** | Temporarily switches the display to a supported resolution that fits the game. Attempts to restore on exit. May change refresh rate or leave borders. Avoid if mode changes disrupt the game. |
 
-**Adaptive sizing** is opt-in. Glide can attempt an initial fit and adjust resizable game windows in capture modes after sustained load. Downward adjustments require a measured busy GPU. Fixed-size windows may ignore requests. The target guides resizing and does not cap the game.
+**Adaptive sizing** is opt-in. Glide can attempt an initial fit, then adjust resizable windows after sustained load. Capture modes use capture timing. Windows mode can adjust using process rates when learning is enabled and available. Display mode and Eco's emergency handoff do not dynamically resize. Fixed-size windows may ignore requests. Glide stops retrying rejected resizes and limits recovery to the original size. The target guides resizing and does not cap the game.
+
+**Live tuning** uses rules independently of the mode ranking. Sustained GPU pressure and low game rates can temporarily simplify shader processing. Recovery requires headroom. Glide cannot force a game to change internal settings or guarantee support for every renderer, storefront, anti-cheat or protected window.
 
 **Power & Boost** keeps the display awake and contains a hidden gameplay cursor in the source client when possible. On an integrated GPU Glide avoids timer, process priority, GPU priority and power-plan boosts. On discrete GPUs it can temporarily raise scheduling priority and request the high performance scheme. Glide releases its panel rendering resources while scaling. It never closes unrelated programs or flushes their memory.
 

@@ -44,6 +44,7 @@ struct Library
     {
         scaleMode = integrated ? ScaleMode::Eco : ScaleMode::FSR1;
         adaptive = false;
+        learning = 1;
         sceneryBoost = !integrated;
         antiShimmer = !integrated;
         sharpLevel = 1;
@@ -55,7 +56,9 @@ struct Library
     }
     void autoTune(const wstring &path)
     {
+        const int keepPolicy = learning;
         resetDefaults();
+        learning = keepPolicy;
         wstring fn = path.empty() ? L"" : fs::path(path).filename().wstring();
         for (auto &ch : fn)
             ch = towlower(ch);
@@ -87,6 +90,7 @@ struct Library
             if (m >= 0 && m <= 5)
                 scaleMode = ScaleMode(m);
             adaptive = GetPrivateProfileInt(key().c_str(), L"Resize", 0, file.c_str()) != 0;
+            learning = clamp<int>(GetPrivateProfileInt(key().c_str(), L"Learning", 1, file.c_str()), 0, 2);
             sceneryBoost = GetPrivateProfileInt(key().c_str(), L"Scenery", !integrated, file.c_str()) != 0;
             antiShimmer = GetPrivateProfileInt(key().c_str(), L"AntiShimmer", !integrated, file.c_str()) != 0;
             sharpLevel = clamp<int>(GetPrivateProfileInt(key().c_str(), L"Sharpness", 1, file.c_str()), 0, 2);
@@ -113,6 +117,7 @@ struct Library
             return;
         WritePrivateProfileString(key().c_str(), L"ModeV2", to_wstring(int(scaleMode)).c_str(), file.c_str());
         WritePrivateProfileString(key().c_str(), L"Resize", adaptive ? L"1" : L"0", file.c_str());
+        WritePrivateProfileString(key().c_str(), L"Learning", to_wstring(learning).c_str(), file.c_str());
         WritePrivateProfileString(key().c_str(), L"Scenery", sceneryBoost ? L"1" : L"0", file.c_str());
         WritePrivateProfileString(key().c_str(), L"AntiShimmer", antiShimmer ? L"1" : L"0", file.c_str());
         WritePrivateProfileString(key().c_str(), L"Sharpness", to_wstring(sharpLevel).c_str(), file.c_str());

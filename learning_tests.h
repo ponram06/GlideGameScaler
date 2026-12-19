@@ -1,0 +1,85 @@
+#pragma once
+
+// Deterministic policy fixtures. No synthetic observations enter a real profile or FPS report.
+inline int testLearning(const fs::path &dir)
+{
+    using namespace tune;
+    fs::create_directories(dir);
+#define VERIFY(condition) do { if (!(condition)) return __LINE__; } while (false)
+    Counter c;
+    VERIFY(c.read(100, 15) < 0);
+    VERIFY(c.read(1100, 45) == 30);
+    VERIFY(c.read(2100, 2) < 0);
+    VERIFY(c.read(5100, 99) < 0);
+    VERIFY(c.read(6100, 99) == 0);
+    Score steady, uneven, idle;
+    for (int n = 0; n < 20; ++n)
+    {
+        VERIFY(!steady.usable());
+        steady.add(30, 30);
+        uneven.add(n % 2 ? 14 : 46, 30);
+        idle.add(0, 30);
+    }
+    VERIFY(steady.usable() && !idle.usable() && steady.reward() > uneven.reward() && uneven.dips == 10);
+    Pressure stress;
+    VERIFY(!stress.update(22, 30, 100, 2000));
+    VERIFY(!stress.update(22, 30, 100, 2000));
+    VERIFY(stress.update(22, 30, 100, 2000));
+    for (int n = 0; n < 4; ++n)
+        VERIFY(stress.update(31, 30, 60, 2000));
+    VERIFY(!stress.update(31, 30, 60, 2000));
+    Bandit b;
+    VERIFY(b.choose(3, true) == 3);
+    b.modes[3].observe(.68);
+    VERIFY(b.choose(3, true) == 5);
+    b.modes[5].observe(.45);
+    VERIFY(b.choose(3, true) == 4);
+    b.modes[4].observe(.96);
+    VERIFY(b.choose(3, true) == 4);
+    b.modes[4].blocked = true;
+    VERIFY(b.choose(3, true) == 1);
+    b.modes[1].observe(.1);
+    VERIFY(b.choose(3, true) == 3);
+    VERIFY(b.choose(5, true) == 5); // Cannot explore Display, FSR or Flow.
+    b.modes[1].blocked = b.modes[5].blocked = true;
+    VERIFY(b.choose(5, true) == -1);
+
+    Training t;
+    t.enabled = t.counterReady = true;
+    t.policy = 1;
+    t.base = t.selected = 5;
+    t.context = L"fixture-AC";
+    t.file = modelFile(dir, L"first");
+    t.score = steady;
+    t.finish(true, false, dir);
+    Training copy;
+    copy.context = t.context;
+    copy.file = t.file;
+    copy.load();
+    VERIFY(copy.bandit.modes[5].runs == 1 && copy.bandit.modes[5].mean == 1);
+    Training other;
+    other.context = L"fixture-battery";
+    other.file = t.file;
+    other.load();
+    VERIFY(!other.bandit.modes[5].runs);
+    other.context = t.context;
+    other.file = modelFile(dir, L"second");
+    other.load();
+    VERIFY(!other.bandit.modes[5].runs);
+    other.counterReady = other.enabled = true;
+    other.score = steady;
+    other.finish(true, true, dir);
+    VERIFY(!fs::exists(other.file));
+    Training failed;
+    failed.context = t.context;
+    failed.file = other.file;
+    failed.counterReady = failed.enabled = true;
+    failed.policy = 2;
+    failed.base = 5;
+    failed.selected = 4;
+    failed.finish(false, false, dir);
+    other.load();
+    VERIFY(other.bandit.modes[4].blocked && !other.bandit.modes[4].runs);
+#undef VERIFY
+    return 0;
+}

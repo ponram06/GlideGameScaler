@@ -24,6 +24,7 @@ enum HitId
     HIT_AUTOWATCH = 24,
     HIT_HUD = 25,
     HIT_GUARD = 26,
+    HIT_LEARN = 27,
     HIT_TARGET_FPS = 30,
     HIT_ADAPTIVE = 31,
     HIT_START = 40,
@@ -70,6 +71,7 @@ inline const vector<HitBox> &layoutHits()
         v.push_back({HIT_HUD, {518, 438, 754, 472}});
 
         // Row 3: Adaptive Resolution
+        v.push_back({HIT_LEARN, {26, 484, 253, 516}});
         v.push_back({HIT_TARGET_FPS, {494, 484, 638, 516}});
         v.push_back({HIT_ADAPTIVE, {648, 484, 754, 516}});
 
@@ -446,7 +448,11 @@ struct PanelUi
             }
 
             // Adaptive Resolution Row
-            text(28, 484, 450, 32, L"Adapt resizable windows toward the FPS target", fmtLabel.get(), cInk);
+            roundBox(26, 484, 227, 32, 9, hoverId == HIT_LEARN ? cCardHov : cCard, learning ? cMint : cBorder);
+            text(26, 484, 227, 32, learning == 2 ? L"Learning  /  Auto  ▾" :
+                 learning ? L"Learning  /  Observe  ▾" : L"Learning  /  Off  ▾",
+                 fmtLabelCenter.get(), learning ? cMint : cMuted);
+            text(267, 484, 216, 32, L"Adaptive window size", fmtLabel.get(), cInk);
             roundBox(494, 484, 144, 32, 9, hoverId == HIT_TARGET_FPS ? cCardHov : cCard, cBorder);
             text(494, 484, 144, 32, L"Target: " + to_wstring(targetFps) + L" FPS", fmtSmallCenter.get(), cMint);
             roundBox(648, 484, 106, 32, 9,
