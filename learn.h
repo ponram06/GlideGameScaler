@@ -133,7 +133,7 @@ struct Training
                 exhausted = true;
                 enabled = false;
                 selected = base;
-                summary = L"No Auto choices left. Reset learning or choose a mode manually.";
+                summary = L"No Auto choices left. Open Advanced → Learning to reset or switch to Observe.";
             }
         }
         return ScaleMode(selected);
@@ -185,11 +185,19 @@ struct Training
                 bandit.modes[selected].observe(score.reward());
                 int best = bandit.choose(base, false);
                 if (saveArm())
+                {
                     summary = wstring(modeName(selected)) + L"  /  " +
                               to_wstring(lround(score.total / score.count)) + L" process frames/s  •  " +
                               to_wstring(score.dips) + L" rate dips  •  " +
                               (best < 0 || !bandit.modes[best].runs ? wstring(L"Learning") :
                                L"Best so far: " + wstring(modeName(best)));
+                    if (policy == 2)
+                    {
+                        int next = bandit.choose(base, true);
+                        if (next >= 0)
+                            summary += L"  •  Next: " + wstring(modeName(next));
+                    }
+                }
                 else
                     summary = L"Could not save local learning data.";
             }

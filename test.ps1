@@ -38,6 +38,10 @@ if($Soak){
   $rates=@(Import-Csv "$dir/last-rates.csv" | Where-Object {[double]$_.ProcessFramesPerSecond -gt 0})
   if($rates.Count -lt 10){throw 'Missing process frame counter samples from test panel'}
   Write-Output "Recorded $($rates.Count) nonzero Windows counter samples in the test panel."
+  if($rates.Count -ge 20 -and $session.PowerChanges -eq '0'){
+   if(!(Select-String -Path bin/test.log -Pattern 'Next: ' -Quiet)){throw 'No Auto choice after the test session'}
+   Write-Output 'Auto scored the test panel and chose a mode for the next activation.'
+  }
  }
  $events=@(Import-Csv "$dir/last-stalls.csv" | Where-Object SessionStart -eq $session.Started)
  if(!$events.Count -or $events.Count -ne [int]$session.Events){throw 'Missing capture gaps from deliberate test pauses'}

@@ -108,17 +108,18 @@ ScaleMode scaleMode = ScaleMode::FSR1;
 int defaultTargetFps() { return !integrated && displayHz >= 110 ? 36 : 30; }
 bool adaptive = false, sceneryBoost = true, antiShimmer = true, gameBoost = true, showHud = true, autoWatch = false;
 int sharpLevel = 1, targetFps = 36;
-int learning = 1;
+constexpr int defaultLearning = 2; // Auto
+int learning = defaultLearning;
 
 #include <iomanip>
 #include "learn.h"
-#include "learning_tests.h"
 #include "stalls.h"
 shared_ptr<StallLog> lastRun;
 wstring lastContext;
 fs::path lastModel;
 int lastChoice = -1;
 #include "profiles.h"
+#include "learning_tests.h"
 #include "recorder.h"
 #include "ui.h"
 
@@ -1707,7 +1708,11 @@ void begin(HWND g)
             try
             {
                 auto path = !dir.empty() && !test ? modelFile(dir, gameLibrary.key()) : fs::path{};
-                chosen = log->training.start(g, log->process.get(), path, test ? 0 : learning, scaleMode,
+                // Give the test panel an isolated, fresh model for each run.
+                if (soak)
+                    path = modelFile(dir, L"panel-" + to_wstring(GetCurrentProcessId()) + L"-" +
+                                          to_wstring(GetTickCount64()));
+                chosen = log->training.start(g, log->process.get(), path, learning, scaleMode,
                                              targetFps, adaptive, ecoGuard);
             }
             catch (...) { log->training.enabled = false; }
@@ -2121,10 +2126,9 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             if (id >= HIT_MODE_BASE && id <= HIT_MODE_BASE + 5)
             {
                 scaleMode = ScaleMode(id - HIT_MODE_BASE);
-                if (learning == 2)
-                    learning = 1; // Explicit mode selection overrides automated choices.
                 gameLibrary.save();
-                statusLine = scaleMode == ScaleMode::Flow ? L"Motion Flow active when GPU < 88%."
+                statusLine = learning == 2 ? L"Starting mode saved. Auto can choose another mode on later runs."
+                           : scaleMode == ScaleMode::Flow ? L"Motion Flow active when GPU < 88%."
                                                           : L"Mode selected. Focus game and press F8.";
             }
             break;
@@ -2331,7 +2335,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
                 << panelSawOverlay << L", output-thread hit " << overlayHit << L", layered " << layeredOk << endl;
             if (soak)
                 log << L"Capture pool resizes " << resizeCount.load() << endl;
-            log << statusLine << L"  " << widthNow << L"x" << heightNow << L" GPU " << gpu << endl;
+            // Keep the diagnostic readable in the default Windows stream locale.
+            auto diagnostic = statusLine;
+            replace(diagnostic.begin(), diagnostic.end(), L'•', L'|');
+            log << diagnostic << L"  " << widthNow << L"x" << heightNow << L" GPU " << gpu << endl;
             DestroyWindow(w);
         }
         return 0;

@@ -4,7 +4,7 @@ Glide is a native Windows 11 x64 scaler for smaller, windowed SDR games. It runs
 
 ## Play
 
-1. Open `bin/Glide.exe`. If your game is already running in a window, switch to it and press **F8**. Press **F8** again to stop.
+1. Open `bin/Glide.exe`, launch your game in windowed mode and press **F8** during gameplay. **Auto learning is on by default.** Press **F8** again to stop.
 2. To open a different game, click **Choose game** or **Change game**. Select a running window, an EXE or a folder. You can also drop the EXE or folder onto Glide.
 3. Click **Launch game**, then press **F8** in the game. If Glide already sees the game window, **Start scaling** gives you 30 seconds to switch back to it. Use **Cancel start** or Escape to cancel.
 
@@ -18,15 +18,15 @@ A lower internal resolution reduces rendering work. External scaling also consum
 
 Press **F8** in a windowed game. Glide looks up the foreground executable and loads its profile, even if you launched the game from a different store. Pick the actual game process through **Change game → Running games** if a launcher starts another EXE. The generic tuner leaves game files and shader caches alone.
 
-Select a game, then open **Advanced → Learning**.
+No setup is required. New games and profiles using the earlier Observe default start in Auto. Previously disabled learning stays off. **Advanced → Learning** overrides the default for the selected game. Selecting a scaling mode sets the starting choice and leaves the learning preference unchanged.
 
 | Setting | Behavior |
 | --- | --- |
-| **Observe** (default) | Keep the selected mode and score eligible sessions. Try different modes manually to compare them. |
-| **Auto** | Start with the selected mode. Across later activations, compare it with Eco, Windows and Fast Sharp. No automatic trials of Display, Flow or FSR unless explicitly selected as the starting mode. |
+| **Auto** (default) | Start with the selected mode. Across later activations, compare it with Eco, Windows and Fast Sharp if the current score falls short. No automatic trials of Display, Flow or FSR unless explicitly selected as the starting mode. |
+| **Observe** | Keep the selected mode and score eligible sessions. Try different modes manually to compare them. |
 | **Off** | Disable the process frame sampler and learning. Existing resource guards still work. |
 
-Play the same section for at least 30 seconds per trial, then press F8 to stop. Open **Learning → Last session details** after stopping. Choose **Avoid** if a mode looks poor or feels delayed despite a good score. **Reset** forgets only that game's learning. Clicking a mode manually returns Auto to Observe. If every candidate is excluded, select a mode manually or reset learning.
+Play normally for at least 30 seconds. When scaling stops, Auto saves eligible scores and shows its next choice for the same setup. Repeating similar scenes makes comparisons more useful. **Advanced → Learning → Last session details** shows scores. Choose **Avoid** if a mode looks poor or feels delayed despite a good score. **Reset** forgets only that game's learning. If every candidate is excluded, switch to Observe or reset learning.
 
 This is a small native contextual bandit. No model downloads, network calls or GPU inference are required. Per-game tables in `%LOCALAPPDATA%/GlideGameScaler/learn-Game*.ini` separate GPU name, power source, source and desktop sizes, desktop refresh, target, adaptive sizing and Eco Guard. A score rewards meeting the target and penalizes sustained shortfalls and sharp second-to-second drops. It gives no extra credit for exceeding the target. The model updates a running mean with more weight on recent sessions, tries untested modes and uses an uncertainty bonus among close candidates. It stops exploring when a mode scores at least 95/100. A failed Auto run or Eco handoff excludes that candidate for this setup. The selected profile stays unchanged.
 
