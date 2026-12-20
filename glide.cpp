@@ -71,7 +71,7 @@ atomic<int> cpu{-1}, ram{}, gb{}, freeGbTenths{}, displayHz{60}, availableMB{-1}
 atomic<int> commitHeadroom{-1};
 atomic<ULONGLONG> lastGpuSample{};
 int cpuCores = 0;
-bool active = false, integrated = false;
+bool active = false, integrated = false, singleGpu = false;
 
 thread telemetryThread;
 atomic<bool> telemetryStop{};
@@ -115,6 +115,7 @@ int learning = defaultLearning;
 
 #include <iomanip>
 #include "dynamic.h"
+#include "gpu_meter.h"
 #include "paging.h"
 winrt::handle limitMap;
 LimitState *limiter = nullptr;
@@ -317,12 +318,37 @@ void telemetryLoop()
         auto session = monitored.load();
         try
         {
-            const bool poll = !session || !session->slowGpuPoll ||
-                              GetTickCount64() - lastGpuSample.load() >= session->gpuInterval();
-            const int gameGpu = sample(poll, session ? session->pid : 0);
+            int gameGpu = -1, total = -1;
+            bool directGpu = false;
+            if (session && session->meter.enabled)
+            {
+                auto &meter = session->meter;
+                const bool ready = meter.read(session->process.get(), gameGpu, total);
+                if (ready && meter.calibrated)
+                {
+                    sample(false);
+                    gpu = total;
+                    lastGpuSample = GetTickCount64();
+                    ++session->directGpuSamples;
+                    directGpu = true;
+                }
+                else
+                {
+                    // Two consecutive PDH collections give a matching interval.
+                    const int reference = sample(true, session->pid);
+                    if (ready) meter.calibrate(gameGpu, total, reference, gpu.load());
+                    gameGpu = reference;
+                }
+            }
+            else
+            {
+                const bool poll = !session || !session->slowGpuPoll ||
+                                  GetTickCount64() - lastGpuSample.load() >= session->gpuInterval();
+                gameGpu = sample(poll, session ? session->pid : 0);
+            }
             if (session)
             {
-                session->samplePressure(gameGpu, memory.sample());
+                session->samplePressure(gameGpu, memory.sample(), directGpu);
                 session->checkpoint();
             }
         }
@@ -1850,6 +1876,9 @@ void begin(HWND g, int rescue = -1)
         // Keep measured runs on the explicitly selected backend.
         log->open(dir, chosen, adaptive, !test && ecoGuard && !benchmark && rescue < 0, telemetryAdapter.get());
         log->benchmark = benchmark;
+        if (!test && !benchmark && chosen == ScaleMode::Display && integrated &&
+            singleGpu && t.enabled && t.counterReady)
+            log->meter.init(t.luid);
         log->training.engageLimiter(log->tightStart);
         monitored.store(log);
         worker = thread(run, g, chosen, adaptive, sceneryBoost, antiShimmer, sharpLevel, targetFps, gameBoost, showHud);
@@ -2621,6 +2650,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
         ad->GetDesc1(&info);
         gpuName = info.Description;
         integrated = info.DedicatedVideoMemory < 1024ULL * 1024 * 1024;
+        for (UINT i = 1; integrated; ++i)
+        {
+            Ptr<IDXGIAdapter1> extra;
+            auto hr = f->EnumAdapters1(i, extra.put());
+            if (hr == DXGI_ERROR_NOT_FOUND) { singleGpu = true; break; }
+            if (FAILED(hr) || FAILED(extra->GetDesc1(&info)) || !(info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+                break;
+        }
     }
 
     if (!test)

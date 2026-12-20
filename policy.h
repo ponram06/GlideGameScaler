@@ -143,8 +143,11 @@ struct Bandit
     // expensive trial on a busy GPU or override an explicit exclusion.
     int underPressure(int base, int choice, bool tight, bool busy) const
     {
-        if ((!tight && !busy) || choice < 0 || choice == 3 || choice == 4) return choice;
+        if ((!tight && !busy) || choice < 0 || choice == 3) return choice;
         auto eligible = [&](int i) { return !modes[i].blocked && !modes[i].noSignal; };
+        // Windows also needs a composited thumbnail. Prefer the user's
+        // capture-free Display path when the iGPU is already saturated.
+        if (choice == 4) return busy && base == 3 && eligible(3) ? 3 : choice;
         if (base == 3 && eligible(3)) return 3;
         if (eligible(4) && (tight || choice == 1)) return 4;
         if (choice == 1 && eligible(5)) return 5;

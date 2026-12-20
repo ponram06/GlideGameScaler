@@ -17,7 +17,18 @@ struct DynamicRate
     {
         if (constrained) cap = 30;
     }
-    int update(double fps, int gpu, unsigned delays, bool reclaiming = false)
+    // Estimate the extra 3D time needed at 35, leaving existing background
+    // work in place. Keep a small margin for sampling noise and scene changes.
+    static bool canRaise(double fps, int game, int total)
+    {
+        if (game < 0) game = total;
+        if (game < 0) return true; // slower, FPS-only path
+        if (total < game) total = game;
+        return fps > 0 && game <= 85 &&
+               total + game * (fps < 35 ? (35 - fps) / fps : 0.) <= 98;
+    }
+    int update(double fps, int gpu, unsigned delays, bool reclaiming = false, int total = -1,
+               bool powerTransition = false)
     {
         ++age;
         if (!(fps > 0 && fps <= 300))
@@ -27,11 +38,17 @@ struct DynamicRate
             return cap;
         }
         missing = 0;
+        if (powerTransition)
+        {
+            // Don't reconfigure RTSS while the laptop changes power states.
+            // Missing-counter release above still takes precedence.
+            stable = weak = age = 0;
+            probing = false;
+            return cap;
+        }
         bool heavy = fps < cap - 3 || delays >= 2 || reclaiming;
         weak = heavy ? weak + 1 : 0;
-        // 30 -> 35 requires ~17% more frames. At 85% busy there is
-        // barely enough budget even if work per frame stays constant.
-        const bool room = gpu < 0 || gpu <= 85;
+        const bool room = canRaise(fps, gpu, total);
         stable = fps >= cap - 1.5 && !delays && !reclaiming && (cap == 35 || room) ? stable + 1 : 0;
         if (!cap) cap = fps < 32 || reclaiming || !room ? 30 : 35;
         else if (age >= 3 && weak >= 2 && cap == 35)

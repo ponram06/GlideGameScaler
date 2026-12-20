@@ -39,6 +39,24 @@ inline int testLearning(const fs::path &dir)
     VERIFY(reclaim.update(900, {0, 700}));
     for (int i=0;i<5;++i) VERIFY(reclaim.update(1900, {4000, 3000}));
     VERIFY(!reclaim.update(1900, {4000, 3000}));
+    int gameUse = -1, totalUse = -1;
+    GameGpuMeter::Snapshot baseTick{100, 200, 500};
+    VERIFY(GameGpuMeter::delta(baseTick, {10000100, 7500200, 9800500}, gameUse, totalUse));
+    VERIFY(gameUse == 75 && totalUse == 98);
+    VERIFY(!GameGpuMeter::delta(baseTick, {10000100, 100, 9800500}, gameUse, totalUse));
+    VERIFY(!GameGpuMeter::delta(baseTick, {10000100, 9700200, 5000500}, gameUse, totalUse));
+    VERIFY(!GameGpuMeter::delta(baseTick, {30000100, 9700200, 9800500}, gameUse, totalUse));
+    GameGpuMeter meter;
+    meter.calibrate(98, 100, 97, 99);
+    VERIFY(meter.enabled && meter.calibrated);
+    meter.calibrate(10, 10, 99, 100);
+    VERIFY(!meter.enabled && !meter.calibrated);
+    meter.calibrate(0, 0, -1, -1);
+    VERIFY(!meter.enabled);
+    VERIFY(!DynamicRate::canRaise(28.6, 83, 83));
+    VERIFY(DynamicRate::canRaise(30, 83, 83));
+    VERIFY(!DynamicRate::canRaise(30, 72, 89));
+    VERIFY(DynamicRate::canRaise(30, 72, 80));
     DynamicRate guarded;
     guarded.start(true);
     for (int i=0;i<100;++i) VERIFY(guarded.update(30, 98, 0) == 30);
@@ -77,11 +95,37 @@ inline int testLearning(const fs::path &dir)
     for(int i=0;i<3;++i) paced.record(i,24,-1,false,100,1800,0,0,false,{});
     VERIFY(mock.target == 30 && paced.rows.back().applied == 35);
     mock.applied = 30;
+    for(int i=0;i<8;++i) paced.record(i,30,-1,false,98,1800,0,0,false,{},75);
+    VERIFY(mock.target == 30);
     for(int i=0;i<5;++i) paced.record(i,30,-1,false,75,1800,0,0,false,{});
     VERIFY(mock.target == 35 && paced.rows.back().applied == 30);
     paced.finish(true,false,{});
     VERIFY(!mock.pid && !mock.target);
     limiter = nullptr;
+    DynamicRate transition;
+    for (int i = 0; i < 5; ++i) VERIFY(transition.update(2, 99, 0, false, 100, true) == 35);
+    for (int i = 0; i < 5; ++i) transition.update(-1, 99, 0, false, 100, true);
+    VERIFY(transition.cap == 0);
+    Training unplug;
+    unplug.enabled = true;
+    unplug.selected = 3;
+    unplug.lastPower = unplug.power = 0;
+    for (int i = 0; i < 6; ++i)
+    {
+        unplug.observePower(1);
+        unplug.record(i, i < 2 ? 2 : 25, -1, false, 100, 1400, 0, 1, false, {}, 100, {}, false, true);
+    }
+    VERIFY(!unplug.valid && unplug.powerDips == 2 && unplug.directLoad.polls == 1);
+    VERIFY(unplug.rows[4].powerTransition && !unplug.rows[5].powerTransition);
+    unplug.finish(true, false, dir);
+    VERIFY(unplug.ratesSaved);
+    {
+        ifstream check(dir / L"last-rates.csv");
+        string line;
+        VERIFY(getline(check, line) && line.ends_with("Game3DBusyMsPerSubmission,PowerTransition"));
+        for (int i = 0; i < 6; ++i) VERIFY(getline(check, line));
+        VERIFY(line.ends_with(",40.00,0"));
+    }
     Library library;
     library.file = dir / L"profiles.ini";
     integrated = true;
@@ -285,6 +329,12 @@ inline int testLearning(const fs::path &dir)
     congested.modes[3].blocked = false;
     VERIFY(congested.choose(3, true) == 3);
     VERIFY(congested.underPressure(3, 1, true, false) == 3);
+    VERIFY(congested.underPressure(3, 4, false, true) == 3);
+    VERIFY(congested.underPressure(3, 4, true, false) == 4);
+    VERIFY(congested.underPressure(5, 4, false, true) == 4);
+    congested.modes[3].blocked = true;
+    VERIFY(congested.underPressure(3, 4, false, true) == 4);
+    congested.modes[3].blocked = false;
     VERIFY(congested.underPressure(5, 1, false, true) == 5);
     VERIFY(congested.underPressure(5, 1, false, false) == 1);
     Score congestedScore;

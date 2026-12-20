@@ -46,6 +46,8 @@ struct StallLog
     Ptr<IDXGIAdapter3> adapter;
     ULONGLONG openedTick = 0;
     bool slowGpuPoll = false, finished = false;
+    GameGpuMeter meter;
+    atomic<unsigned> directGpuSamples{};
     unsigned busyPolls = 0; // owned by telemetry thread
     unsigned gpuInterval() const
     {
@@ -95,7 +97,7 @@ struct StallLog
     }
 
     // Only called by the telemetry thread. Brief dips do not stop scaling.
-    void samplePressure(int gameGpu, PageTraffic traffic = {})
+    void samplePressure(int gameGpu, PageTraffic traffic = {}, bool directGpu = false)
     {
         const auto now = GetTickCount64();
         if (gameGpu >= 0) busyPolls = gameGpu >= 95 ? min(3u, busyPolls + 1) : 0;
@@ -159,7 +161,7 @@ struct StallLog
             pace = {};
         }
         training.poll(process.get(), gpu.load(), physical, readRate.load(), onBattery.load(),
-                      captureMs.load() != 0, unsigned(frames.load()), interval, gameGpu, traffic, limited);
+                      captureMs.load() != 0, unsigned(frames.load()), interval, gameGpu, traffic, limited, directGpu);
         const bool danger = (physical >= 0 && physical < 320) || (commit >= 0 && commit < 512);
         pressureSeconds = danger ? pressureSeconds + 1 : 0;
         if (pressureSeconds >= 3)
@@ -274,6 +276,7 @@ struct StallLog
                    << "\nMinAvailableMiB=" << minAvailable.load() << "\nPeakGameReadMiBps=" << peakReads.load()
                    << "\nOnBattery=" << onBattery.load() << "\nPowerChanges=" << powerChanges.load()
                    << "\nGpuSamples=" << samples.load() << "\nGpuAtLeast95Samples=" << saturated.load()
+                   << "\nDirectGpuSamples=" << directGpuSamples.load()
                    << "\nProcessCounterAvailable=" << int(training.counterReady)
                    << "\nProcessSamples=" << training.processSamples.load()
                    << "\nLastProcessRateTenths=" << training.processTenths.load()
@@ -312,6 +315,7 @@ struct StallLog
                         status << '\n' << prefix << "EffectiveFPS=" << p.score.total / p.score.count;
                 };
                 writePhase("", training.primary);
+                status << "\nPowerTransitionDips=" << training.powerDips;
                 if (training.limitPid)
                     status << "\nRTSSProfileSamples=" << training.limitedSamples
                            << "\nProbeBackoff=" << training.pacing.backoff;

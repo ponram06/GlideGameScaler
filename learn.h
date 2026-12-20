@@ -24,6 +24,7 @@ struct Training
         int requested, applied, limiterError;
         PageTraffic pages;
         bool reclaiming;
+        bool directGpu, powerTransition;
     };
     struct Phase
     {
@@ -39,6 +40,15 @@ struct Training
     bool enabled = false, closed = false, valid = true, counterReady = false, exhausted = false;
     int base = 0, selected = 0, target = 30, power = -1, policy = 0;
     int syncedLimit = 0;
+    int lastPower = -1;
+    unsigned settling = 0, powerDips = 0;
+    void observePower(int battery)
+    {
+        if (battery != power) valid = false;
+        if (battery >= 0 && lastPower >= 0 && battery != lastPower) settling = 5;
+        else if (settling) --settling;
+        if (battery >= 0) lastPower = battery;
+    }
     DWORD limitPid = 0;
     DynamicRate pacing;
     bool engaged = false;
@@ -145,7 +155,7 @@ struct Training
         base = selected = int(chosen);
         target = fps;
         started = GetTickCount64();
-        power = powerNow();
+        lastPower = power = powerNow();
         ULONG unused = 0;
         counterReady = identify(game) && query(proc, unused);
         RECT r{};
@@ -212,13 +222,13 @@ struct Training
     bool captures() const { return selected != int(ScaleMode::Display) && selected != int(ScaleMode::Windows); }
 
     void poll(HANDLE proc, int load, int free, int reads, int battery, bool handoff, unsigned submitted,
-              tune::Pace pace, int gameGpu, PageTraffic traffic, bool reclaiming)
+              tune::Pace pace, int gameGpu, PageTraffic traffic, bool reclaiming, bool directGpu)
     {
         if (!enabled) return;
         lock_guard<mutex> lock(gate);
         if (closed) return;
         const auto now = GetTickCount64();
-        if (battery != power) valid = false;
+        observePower(battery);
         if (handoff && !switched)
         {
             switched = true;
@@ -238,12 +248,12 @@ struct Training
         if (now - (handoff ? transition : started) < 4000)
             return;
         record(unsigned((now - started) / 1000), process, source, captureMode, load, free, reads,
-               battery, handoff, pace, gameGpu, traffic, reclaiming);
+               battery, handoff, pace, gameGpu, traffic, reclaiming, directGpu);
     }
 
     void record(unsigned second, double process, double source, bool captureMode, int load, int free,
                 int reads, int battery, bool handoff, tune::Pace pace, int gameGpu = -1,
-                PageTraffic traffic = {}, bool reclaiming = false)
+                PageTraffic traffic = {}, bool reclaiming = false, bool directGpu = false)
     {
         auto r = tune::measure(process, source, captureMode);
         auto &part = handoff ? after : primary;
@@ -277,7 +287,8 @@ struct Training
         processTenths = tenths(r.process);
         rateTenths = tenths(r.effective);
         captureTenths = tenths(r.capture);
-        if (selected == int(ScaleMode::Display) && !handoff)
+        if (settling && r.process > 0 && r.process < target * .5) ++powerDips;
+        if (!settling && selected == int(ScaleMode::Display) && !handoff)
             directLoad.add(gameGpu, r.process, target);
         int requested = 0, applied = 0, error = 0;
         if (engaged)
@@ -293,11 +304,12 @@ struct Training
                 // requesting the next one. Never wait in the renderer.
                 if (!error && requested == applied)
                     limiter->target = pacing.update(r.process > 0 ? r.process : r.effective,
-                                                   gameGpu >= 0 ? gameGpu : load, pace.queued, reclaiming);
+                                                   gameGpu >= 0 ? gameGpu : load, pace.queued, reclaiming, load,
+                                                   settling != 0);
             }
         }
         rows.push_back({second, r, load, free, reads, battery, handoff ? int(ScaleMode::Windows) : selected,
-                        pace, gameGpu, requested, applied, error, traffic, reclaiming});
+                        pace, gameGpu, requested, applied, error, traffic, reclaiming, directGpu, settling != 0});
         light = pressure.update(r.effective, target, load, free);
         if (allowRescue && valid && !handoff && rescueMode < 0)
             rescueMode = bandit.rescue(selected, s, part.invalid, part.silent);
@@ -374,7 +386,8 @@ struct Training
                 }
             }
             else if (summary.empty())
-                summary = !valid ? L"Power source changed. Run excluded from learning."
+                summary = powerDips ? L"FPS fell during a power switch. Check the charger connection."
+                        : !valid ? L"Run excluded from learning after interruption or power change."
                         : !processSamples.load() && !primary.fallback && primary.invalid >= 20 ?
                           L"No reliable frame counter. Auto will prefer a measurable mode."
                         : L"No score yet. Learning needs 20 valid samples after warmup.";
@@ -382,7 +395,8 @@ struct Training
             ofstream log(tmp, ios::trunc);
             log << "Second,ProcessFramesPerSecond,Gpu3DPercent,AvailableMiB,GameReadMiBps,OnBattery,ModeId,"
                    "CaptureFPS,EffectiveFPS,Source,SubmitGaps65,QueueGaps,SubmitGaps100,GameGpu3DPercent,"
-                   "RequestedLimit,RTSSProfileLimit,LimiterError,PagesInPerSec,PagesOutPerSec,ReclaimGuard\n"
+                   "RequestedLimit,RTSSProfileLimit,LimiterError,PagesInPerSec,PagesOutPerSec,ReclaimGuard,"
+                   "Game3DBusyMsPerSubmission,PowerTransition\n"
                 << fixed << setprecision(2);
             for (auto &s : rows)
             {
@@ -400,7 +414,12 @@ struct Training
                 if (s.pages.in >= 0) log << s.pages.in;
                 log << ',';
                 if (s.pages.out >= 0) log << s.pages.out;
-                log << ',' << s.reclaiming << '\n';
+                log << ',' << s.reclaiming << ',';
+                // Only pair matching one-second intervals. Fallback PDH
+                // readings can span several frame-counter samples.
+                if (s.directGpu && s.rate.process > 0 && s.gameGpu >= 0)
+                    log << 10.0 * s.gameGpu / s.rate.process;
+                log << ',' << s.powerTransition << '\n';
             }
             log.close();
             if (log)
