@@ -115,6 +115,7 @@ int learning = defaultLearning;
 
 #include <iomanip>
 #include "dynamic.h"
+#include "paging.h"
 winrt::handle limitMap;
 LimitState *limiter = nullptr;
 bool dynamicEnabled = false;
@@ -310,6 +311,7 @@ int sample(bool updateGpu = true, DWORD gamePid = 0)
 void telemetryLoop()
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    PageMonitor memory;
     while (!telemetryStop)
     {
         auto session = monitored.load();
@@ -320,7 +322,7 @@ void telemetryLoop()
             const int gameGpu = sample(poll, session ? session->pid : 0);
             if (session)
             {
-                session->samplePressure(gameGpu);
+                session->samplePressure(gameGpu, memory.sample());
                 session->checkpoint();
             }
         }
@@ -755,6 +757,9 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
 
         if (mode == ScaleMode::Display)
         {
+            BackgroundPages background;
+            if (!test && !stalls.benchmark) background.enter();
+            stalls.lowerMemoryPriority = background.changed;
             // This worker only watches focus after setup. Leave the game's
             // render and input threads alone, even on a shared CPU/GPU budget.
             RECT c = clientRectScreen(game);
@@ -953,6 +958,14 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
             check_hresult(swap->GetBuffer(0, IID_PPV_ARGS(back.put())));
             Ptr<ID3D11RenderTargetView> rt;
             check_hresult(d->CreateRenderTargetView(back.get(), nullptr, rt.put()));
+            auto clearBars = [&](int width, int height) {
+                constexpr float black[4] = {0, 0, 0, 1};
+                D3D11_RECT bars[4];
+                const UINT count = letterboxBands(dims, width, height, bars);
+                if (!count) return;
+                if (clearContext) clearContext->ClearView(rt.get(), black, bars, count);
+                else ctx->ClearRenderTargetView(rt.get(), black);
+            };
 
             Ptr<ID3D11VertexShader> vs;
             Ptr<ID3D11PixelShader> psEasu, psRcas, psFastSharp, psScale, psAntiShimmer, psLuma, psCoarse, psFine,
@@ -1270,25 +1283,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 D3D11_BOX box{UINT(x), UINT(y), 0, UINT(x + w), UINT(y + h), 1};
                 if (eco)
                 {
-                    if (dims.cx != w || dims.cy != h)
-                    {
-                        constexpr float black[4] = {0, 0, 0, 1};
-                        // Only touch pixels outside the copy. FLIP_DISCARD requires repainting bars every frame.
-                        const LONG left = (dims.cx - w) / 2, top = (dims.cy - h) / 2;
-                        const D3D11_RECT bands[] = {{0, 0, dims.cx, top},
-                                                    {0, top + h, dims.cx, dims.cy},
-                                                    {0, top, left, top + h},
-                                                    {left + w, top, dims.cx, top + h}};
-                        D3D11_RECT valid[4];
-                        UINT n = 0;
-                        for (auto band : bands)
-                            if (band.left < band.right && band.top < band.bottom)
-                                valid[n++] = band;
-                        if (clearContext && n)
-                            clearContext->ClearView(rt.get(), black, valid, n);
-                        else
-                            ctx->ClearRenderTargetView(rt.get(), black);
-                    }
+                    clearBars(w, h);
                     ctx->CopySubresourceRegion(back.get(), 0, (dims.cx - w) / 2, (dims.cy - h) / 2, 0, src.get(), 0,
                                                &box);
                     frame.Close();
@@ -1352,12 +1347,11 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 };
 
                 auto presentInput = [&](ID3D11ShaderResourceView *inputSrv) {
+                    clearBars(vpW, vpH);
                     if (lightFallback)
                     {
                         auto target = rt.get();
                         ctx->OMSetRenderTargets(1, &target, nullptr);
-                        float black[4] = {0, 0, 0, 1};
-                        ctx->ClearRenderTargetView(target, black);
                         D3D11_VIEWPORT vp{float(vpX), float(vpY), float(vpW), float(vpH), 0.0f, 1.0f};
                         ctx->RSSetViewports(1, &vp);
                         setParams(w, h, vpW, vpH);
@@ -1380,8 +1374,6 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
 
                         auto target = rt.get();
                         ctx->OMSetRenderTargets(1, &target, nullptr);
-                        float black[4] = {0, 0, 0, 1};
-                        ctx->ClearRenderTargetView(target, black);
                         D3D11_VIEWPORT vp2{float(vpX), float(vpY), float(vpW), float(vpH), 0.0f, 1.0f};
                         ctx->RSSetViewports(1, &vp2);
                         ID3D11ShaderResourceView *eSv = easuSrv.get();
@@ -1394,8 +1386,6 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                     {
                         auto target = rt.get();
                         ctx->OMSetRenderTargets(1, &target, nullptr);
-                        float black[4] = {0, 0, 0, 1};
-                        ctx->ClearRenderTargetView(target, black);
                         D3D11_VIEWPORT vp{float(vpX), float(vpY), float(vpW), float(vpH), 0.0f, 1.0f};
                         ctx->RSSetViewports(1, &vp);
                         setParams(w, h, vpW, vpH);
@@ -1859,7 +1849,8 @@ void begin(HWND g, int rescue = -1)
         }
         // Keep measured runs on the explicitly selected backend.
         log->open(dir, chosen, adaptive, !test && ecoGuard && !benchmark && rescue < 0, telemetryAdapter.get());
-        log->training.engageLimiter();
+        log->benchmark = benchmark;
+        log->training.engageLimiter(log->tightStart);
         monitored.store(log);
         worker = thread(run, g, chosen, adaptive, sceneryBoost, antiShimmer, sharpLevel, targetFps, gameBoost, showHud);
     }

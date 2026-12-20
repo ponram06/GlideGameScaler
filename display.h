@@ -1,4 +1,17 @@
 #pragma once
+
+// Every output pass overwrites its full centered viewport. A discard
+// swap chain still needs the surrounding pixels repainted each frame.
+inline UINT letterboxBands(SIZE canvas, LONG width, LONG height, D3D11_RECT (&out)[4])
+{
+    const LONG x = (canvas.cx - width) / 2, y = (canvas.cy - height) / 2;
+    UINT n = 0;
+    if (y > 0) out[n++] = {0, 0, canvas.cx, y};
+    if (y + height < canvas.cy) out[n++] = {0, y + height, canvas.cx, canvas.cy};
+    if (x > 0) out[n++] = {0, y, x, y + height};
+    if (x + width < canvas.cx) out[n++] = {x + width, y, canvas.cx, y + height};
+    return n;
+}
 #include <filesystem>
 #include <fstream>
 

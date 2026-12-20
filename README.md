@@ -18,7 +18,15 @@ On a new installation, select a game and turn on **Advanced → Dynamic 30–35 
 
 Only `bin/Dynamic.ps1` requests elevation for the small GlideLimiter helper. Approve it once per launch, wait for **30–35 ready**, then press F8 in the game. If the prompt is declined, Glide can still scale. Toggle the option off and on to retry. Benchmarks, Observe, Off and detected native Uncharted sync caps bypass this limiter.
 
-The controller starts at 35. After warmup it samples game submissions, falling back to capture when needed. Repeated slow samples or queue stalls lower the ceiling to 30. Steady delivery triggers a 35 FPS probe. Failed probes increase the time between retries under high load, up to 80 samples. Glide saves the retry setting locally after an eligible session. Five missing readings release the limit. No render-scale changes, generated frames or input buffers are required. A cap cannot raise low FPS, and pacing may affect input latency.
+The controller starts at 30 FPS when memory is tight or the selected mode has a history of GPU saturation. Otherwise it starts at 35. After warmup it samples game submissions, falling back to capture when needed. Repeated slow samples, queue stalls or memory pressure lower the ceiling to 30. With GPU data, a 35 FPS trial requires steady delivery at 30 and GPU load of 85% or less. Without GPU data, it waits longer. Failed probes increase the time between retries. Glide saves the retry setting locally after an eligible session. Five missing frame readings release the limit. A cap cannot raise low FPS, and pacing may affect input latency.
+
+## Memory pressure during play
+
+Display mode lowers Glide's own memory priority during normal play and restores it on exit. This lets Windows favor other processes when reclaiming memory. Glide never empties the game's working set or changes the page file. Display mode also defers routine diagnostic writes for up to 45 seconds during pressure and saves the final session on stop.
+
+`PagesInPerSec` and `PagesOutPerSec` in `last-rates.csv` measure system traffic, including memory-mapped files. Blank readings indicate unavailable counters. The `ReclaimGuard` flag requires less than 1,536 MiB available and at least 2,048 pages in or 512 pages out per second in two of the last three samples. Six quiet samples clear the flag. These are heuristics for avoiding extra work. They cannot identify which application caused a page fault.
+
+For shader-based scaling Glide skips redundant full-surface clears and repaints only the black borders when supported. Display mode already bypasses this rendering path.
 
 The helper targets only the foreground executable and attempts to restore its previous numeric profile limit on focus loss, F8 stop or Glide exit. Global settings are left alone. RTSS identifies apps by filename. A profile can remain after use, and forced termination of the helper can leave a limit set. Check the game's RTSS profile if this happens. An existing lower cap, unsupported executable name, or game-specific detection rules can prevent limiting.
 

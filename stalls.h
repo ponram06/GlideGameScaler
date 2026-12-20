@@ -53,6 +53,10 @@ struct StallLog
     }
     ULONGLONG prevBytes = 0, prevTick = 0, lastWrite = 0;
     unsigned pressureSeconds = 0;
+    ReclaimGuard reclaim;
+    atomic<unsigned> reclaimIntervals{};
+    atomic<bool> reclaiming{}, lowerMemoryPriority{};
+    bool benchmark = false;
     bool tightStart = false, heapCleaned = false, pressureOverride = false;
     SYSTEMTIME opened{};
 
@@ -91,7 +95,7 @@ struct StallLog
     }
 
     // Only called by the telemetry thread. Brief dips do not stop scaling.
-    void samplePressure(int gameGpu)
+    void samplePressure(int gameGpu, PageTraffic traffic = {})
     {
         const auto now = GetTickCount64();
         if (gameGpu >= 0) busyPolls = gameGpu >= 95 ? min(3u, busyPolls + 1) : 0;
@@ -128,6 +132,9 @@ struct StallLog
                 workingSet = int(mem.WorkingSetSize >> 20);
         }
         const int physical = availableMB.load(), commit = commitHeadroom.load();
+        const bool limited = reclaim.update(physical, traffic);
+        reclaiming = limited;
+        if (limited) ++reclaimIntervals;
         if (physical >= 0 && (minAvailable < 0 || physical < minAvailable))
             minAvailable = physical;
         peakReads = max(peakReads.load(), readRate.load());
@@ -152,7 +159,7 @@ struct StallLog
             pace = {};
         }
         training.poll(process.get(), gpu.load(), physical, readRate.load(), onBattery.load(),
-                      captureMs.load() != 0, unsigned(frames.load()), interval, gameGpu);
+                      captureMs.load() != 0, unsigned(frames.load()), interval, gameGpu, traffic, limited);
         const bool danger = (physical >= 0 && physical < 320) || (commit >= 0 && commit < 512);
         pressureSeconds = danger ? pressureSeconds + 1 : 0;
         if (pressureSeconds >= 3)
@@ -216,7 +223,10 @@ struct StallLog
         {
             lock_guard<mutex> serial(writer);
             const auto tick = GetTickCount64();
-            if (finished || (!reason && lastWrite && tick - lastWrite < 15000))
+            // Display has no capture events to drain. Defer optional periodic
+            // disk writes during reclamation, but always save the final report.
+            const bool defer = mode == ScaleMode::Display && reclaiming.load();
+            if (finished || (!reason && lastWrite && tick - lastWrite < (defer ? 45000u : 15000u)))
                 return;
             if (reason)
                 finished = true;
@@ -280,6 +290,8 @@ struct StallLog
                    << "\nEcoGpuLocalMiB=" << captureLocal.load() << "\nEcoGpuNonLocalMiB=" << captureShared.load()
                    << "\nMemoryTightAtStart=" << tightStart << "\nHeapOptimizeSucceeded=" << heapCleaned
                    << "\nPressureModeOverride=" << pressureOverride
+                   << "\nGlideMemoryPriorityLowered=" << lowerMemoryPriority.load()
+                   << "\nReclaimIntervals=" << reclaimIntervals.load()
                    << "\nFallback=" << (captureMs.load() ? EcoPressure::name(requested.load()) : "none")
                    << "\nCapturePhaseMs=" << captureMs.load()
                    << "\nEnd=" << (reason ? reason : "active");

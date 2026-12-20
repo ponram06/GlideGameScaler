@@ -14,12 +14,48 @@ inline int testLearning(const fs::path &dir)
     VERIFY(hotkeyTarget(L"B/game.exe", L"A/u4.exe", false));
     VERIFY(tightMemory(750, 7000) && tightMemory(2000, 1000));
     VERIFY(!tightMemory(-1, -1) && !tightMemory(1280, 1536));
+    D3D11_RECT bars[4];
+    VERIFY(letterboxBands({1920,1200},1920,1200,bars) == 0);
+    VERIFY(letterboxBands({1920,1200},1920,1080,bars) == 2);
+    VERIFY(bars[0].bottom == 60 && bars[1].top == 1140);
+    // Odd sizes must cover every outside pixel once, with no overlap.
+    for (int w = 1; w <= 9; ++w)
+        for (int h = 1; h <= 7; ++h)
+        {
+            UINT n = letterboxBands({9,7},w,h,bars);
+            for (LONG x = 0; x < 9; ++x)
+                for (LONG y = 0; y < 7; ++y)
+                {
+                    int hits = 0;
+                    for (UINT j = 0; j < n; ++j) hits += !!PtInRect(&bars[j], POINT{x,y});
+                    const auto l = (9-w)/2, t = (7-h)/2;
+                    VERIFY(hits == int(x < l || x >= l+w || y < t || y >= t+h));
+                }
+        }
+    ReclaimGuard reclaim;
+    VERIFY(!reclaim.update(900, {}));
+    VERIFY(!reclaim.update(900, {9000, 0}));
+    VERIFY(!reclaim.update(900, {0, 0}));
+    VERIFY(reclaim.update(900, {0, 700}));
+    for (int i=0;i<5;++i) VERIFY(reclaim.update(1900, {4000, 3000}));
+    VERIFY(!reclaim.update(1900, {4000, 3000}));
+    DynamicRate guarded;
+    guarded.start(true);
+    for (int i=0;i<100;++i) VERIFY(guarded.update(30, 98, 0) == 30);
+    for (int i=0;i<10;++i) VERIFY(guarded.update(30, 70, 0, true) == 30);
+    for (int i=0;i<5;++i) guarded.update(30, 78, 0);
+    VERIFY(guarded.cap == 35);
+    VERIFY(guarded.update(32, 95, 0, true) == 35);
+    for (int i=0;i<2;++i) guarded.update(31, 95, 0, true);
+    VERIFY(guarded.cap == 30);
     DynamicRate dynamic;
     VERIFY(dynamic.update(14, 100, 3) == 35);
     for(int i=0;i<3;++i) dynamic.update(35, 90, 0);
     VERIFY(dynamic.update(23, 99, 0) == 35);
     VERIFY(dynamic.update(26, 99, 0) == 30);
     for(int i=0;i<10;++i) dynamic.update(30, 100, 0);
+    VERIFY(dynamic.cap == 30);
+    for(int i=0;i<5;++i) dynamic.update(30, 82, 0);
     VERIFY(dynamic.cap == 35);
     for(int i=0;i<3;++i) dynamic.update(25, 100, 0);
     VERIFY(dynamic.cap == 30 && dynamic.backoff == 1);

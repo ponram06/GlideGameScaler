@@ -22,6 +22,8 @@ struct Training
         tune::Pace pace;
         int gameGpu;
         int requested, applied, limiterError;
+        PageTraffic pages;
+        bool reclaiming;
     };
     struct Phase
     {
@@ -41,10 +43,11 @@ struct Training
     DynamicRate pacing;
     bool engaged = false;
     unsigned limitedSamples = 0;
-    void engageLimiter()
+    void engageLimiter(bool tight = false)
     {
         if (!limitPid || !enabled || !limiterReady()) return;
         engaged = true;
+        pacing.start(tight || bandit.modes[selected].gpuLimited);
         limiter->target = pacing.cap;
         limiter->pid = LONG(limitPid);
     }
@@ -209,7 +212,7 @@ struct Training
     bool captures() const { return selected != int(ScaleMode::Display) && selected != int(ScaleMode::Windows); }
 
     void poll(HANDLE proc, int load, int free, int reads, int battery, bool handoff, unsigned submitted,
-              tune::Pace pace, int gameGpu)
+              tune::Pace pace, int gameGpu, PageTraffic traffic, bool reclaiming)
     {
         if (!enabled) return;
         lock_guard<mutex> lock(gate);
@@ -235,11 +238,12 @@ struct Training
         if (now - (handoff ? transition : started) < 4000)
             return;
         record(unsigned((now - started) / 1000), process, source, captureMode, load, free, reads,
-               battery, handoff, pace, gameGpu);
+               battery, handoff, pace, gameGpu, traffic, reclaiming);
     }
 
     void record(unsigned second, double process, double source, bool captureMode, int load, int free,
-                int reads, int battery, bool handoff, tune::Pace pace, int gameGpu = -1)
+                int reads, int battery, bool handoff, tune::Pace pace, int gameGpu = -1,
+                PageTraffic traffic = {}, bool reclaiming = false)
     {
         auto r = tune::measure(process, source, captureMode);
         auto &part = handoff ? after : primary;
@@ -289,11 +293,11 @@ struct Training
                 // requesting the next one. Never wait in the renderer.
                 if (!error && requested == applied)
                     limiter->target = pacing.update(r.process > 0 ? r.process : r.effective,
-                                                   gameGpu >= 0 ? gameGpu : load, pace.queued);
+                                                   gameGpu >= 0 ? gameGpu : load, pace.queued, reclaiming);
             }
         }
         rows.push_back({second, r, load, free, reads, battery, handoff ? int(ScaleMode::Windows) : selected,
-                        pace, gameGpu, requested, applied, error});
+                        pace, gameGpu, requested, applied, error, traffic, reclaiming});
         light = pressure.update(r.effective, target, load, free);
         if (allowRescue && valid && !handoff && rescueMode < 0)
             rescueMode = bandit.rescue(selected, s, part.invalid, part.silent);
@@ -378,7 +382,7 @@ struct Training
             ofstream log(tmp, ios::trunc);
             log << "Second,ProcessFramesPerSecond,Gpu3DPercent,AvailableMiB,GameReadMiBps,OnBattery,ModeId,"
                    "CaptureFPS,EffectiveFPS,Source,SubmitGaps65,QueueGaps,SubmitGaps100,GameGpu3DPercent,"
-                   "RequestedLimit,RTSSProfileLimit,LimiterError\n"
+                   "RequestedLimit,RTSSProfileLimit,LimiterError,PagesInPerSec,PagesOutPerSec,ReclaimGuard\n"
                 << fixed << setprecision(2);
             for (auto &s : rows)
             {
@@ -392,7 +396,11 @@ struct Training
                                s.rate.capture >= 0 ? "min(process|capture)" : "process")
                     << ',' << s.pace.gaps << ',' << s.pace.queued << ',' << s.pace.severe << ',';
                 if (s.gameGpu >= 0) log << s.gameGpu;
-                log << ',' << s.requested << ',' << s.applied << ',' << s.limiterError << '\n';
+                log << ',' << s.requested << ',' << s.applied << ',' << s.limiterError << ',';
+                if (s.pages.in >= 0) log << s.pages.in;
+                log << ',';
+                if (s.pages.out >= 0) log << s.pages.out;
+                log << ',' << s.reclaiming << '\n';
             }
             log.close();
             if (log)
