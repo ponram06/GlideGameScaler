@@ -39,6 +39,14 @@ inline int testLearning(const fs::path &dir)
     VERIFY(reclaim.update(900, {0, 700}));
     for (int i=0;i<5;++i) VERIFY(reclaim.update(1900, {4000, 3000}));
     VERIFY(!reclaim.update(1900, {4000, 3000}));
+    ReclaimGuard streaming;
+    VERIFY(!streaming.update(1200, {10, 0}, 160));
+    VERIFY(!streaming.update(2300, {9000, 0}, 160));
+    VERIFY(!streaming.update(1200, {9000, 0}, -1));
+    streaming = {};
+    VERIFY(streaming.update(1200, {3700, 0}, 178));
+    for (int i = 0; i < 5; ++i) VERIFY(streaming.update(1700, {0, 0}));
+    VERIFY(!streaming.update(1700, {0, 0}));
     int gameUse = -1, totalUse = -1;
     GameGpuMeter::Snapshot baseTick{100, 200, 500};
     VERIFY(GameGpuMeter::delta(baseTick, {10000100, 7500200, 9800500}, gameUse, totalUse));
@@ -132,9 +140,9 @@ inline int testLearning(const fs::path &dir)
     {
         ifstream check(dir / L"last-rates.csv");
         string line;
-        VERIFY(getline(check, line) && line.ends_with("Game3DBusyMsPerSubmission,PowerTransition"));
+        VERIFY(getline(check, line) && line.ends_with("Game3DBusyMsPerSubmission,PowerTransition,HeavyGpuScene"));
         for (int i = 0; i < 6; ++i) VERIFY(getline(check, line));
-        VERIFY(line.ends_with(",40.00,0"));
+        VERIFY(line.ends_with(",40.00,0,0"));
     }
     Library library;
     library.file = dir / L"profiles.ini";
@@ -317,6 +325,31 @@ inline int testLearning(const fs::path &dir)
         heavy.record(i, 24, -1, false, 100, 2200, 2, 0, false, {}, i % 3 ? -1 : 40);
     heavy.finish(true, false, dir);
     VERIFY(!heavy.bandit.modes[3].gpuLimited && heavy.nextMode() == 5);
+    Training sections;
+    sections.enabled = sections.counterReady = true;
+    sections.policy = 2;
+    sections.target = 30;
+    sections.selected = sections.base = 3;
+    sections.file = modelFile(dir, L"sections");
+    sections.context = L"isolated";
+    for (unsigned i = 1; i <= 40; ++i)
+    {
+        bool slow = i > 20 && i <= 30 && i != 24 && i != 27;
+        sections.record(i, slow ? 21 : 30, -1, false, 100, 1800, 3, 0, false, {}, slow ? 98 : 70, {}, false, true);
+        if (i == 30) VERIFY(sections.directLoad.inScene && sections.rows.back().heavyScene);
+        if (i == 34) VERIFY(!sections.directLoad.inScene);
+    }
+    VERIFY(sections.directLoad.scenes == 1 && sections.directLoad.constrained());
+    sections.finish(true, false, dir);
+    VERIFY(sections.bandit.modes[3].gpuLimited && sections.nextMode() == 3);
+    DirectLoad split;
+    for (unsigned i = 1; i <= 50; ++i) split.add(50, 30, 30, i, true);
+    for (unsigned i = 51; i <= 56; ++i) split.add(99, 21, 30, i, true);
+    split.add(-1, 21, 30, 57, false);
+    for (unsigned i = 58; i <= 63; ++i) split.add(99, 21, 30, i, true);
+    for (unsigned i = 70; i <= 75; ++i) split.add(99, 21, 30, i, true);
+    for (unsigned i = 76; i <= 85; ++i) split.add(99, 21, 30, i, false);
+    VERIFY(!split.scenes && !split.constrained());
     StallLog polling;
     polling.mode = ScaleMode::Display;
     polling.busyPolls = 3;

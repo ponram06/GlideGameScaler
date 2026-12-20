@@ -28,7 +28,7 @@ During a 35 FPS trial, a fresh paired reading of at least 95% game GPU use and o
 
 Display mode lowers Glide's own memory priority during normal play and restores it on exit. This lets Windows favor other processes when reclaiming memory. Glide never empties the game's working set or changes the page file. Display mode also defers routine diagnostic writes for up to 45 seconds during pressure and saves the final session on stop.
 
-`PagesInPerSec` and `PagesOutPerSec` in `last-rates.csv` measure system traffic, including memory-mapped files. Blank readings indicate unavailable counters. The `ReclaimGuard` flag requires less than 1,536 MiB available and at least 2,048 pages in or 512 pages out per second in two of the last three samples. Six quiet samples clear the flag. These are heuristics for avoiding extra work. They cannot identify which application caused a page fault.
+`PagesInPerSec` and `PagesOutPerSec` in `last-rates.csv` measure system traffic, including memory-mapped files. Blank readings indicate unavailable counters. The `ReclaimGuard` flag requires less than 1,536 MiB available and at least 2,048 pages in or 512 pages out per second in two of the last three samples. If the game also reads at least 64 MiB/s, one such sample activates the guard. Six quiet samples clear it. Glide holds off on 35 FPS trials and defers optional Display log writes under pressure. These readings cannot identify which application caused a page fault.
 
 For shader-based scaling Glide skips redundant full-surface clears and repaints only the black borders when supported. Display mode already bypasses this rendering path.
 
@@ -62,7 +62,12 @@ On a single integrated GPU with one 3D engine, Display learning can read the gam
 
 `DirectGpuSamples` counts successful direct readings. For aligned samples, `Game3DBusyMsPerSubmission` estimates the game's average 3D engine time per submitted frame from GPU use and process FPS. Sustained values above 33.3 ms exceed the 30 FPS budget on that engine. This estimate cannot measure individual frame times, displayed FPS or input latency.
 
-The session summary reports `GameGpuPolls`, `GameGpuSaturated`, `GameGpuSlow` and `GameGpuLimited`. Each poll requires a valid game frame rate. At least five polls are required, with 80% at or above 95% GPU use and at least two polls (20% or more) simultaneously below 90% of the FPS target. After a scored run meets those conditions, Auto keeps eligible Display on the next activation in the same setup. A later scored Display session with at least five polls can clear that preference. Manual exclusions still take precedence. This avoids extra capture work without resizing the game, limiting FPS or inserting frames. A GPU-bound game can still fall below the target.
+The session summary reports `GameGpuPolls`, `GameGpuSaturated`, `GameGpuSlow`, `GameGpuHeavyScenes` and `GameGpuLimited`. A slow GPU sample requires both at least 95% game 3D use and less than 90% of the target FPS. Two checks can flag a GPU limit.
+
+- A sustained slowdown starts with eight slow samples in ten consecutive direct readings. Four consecutive readings outside that condition end the slowdown. Missing readings, power transitions and gaps break the window. The CSV marks active periods as `HeavyGpuScene`. Dynamic pacing waits for recovery before trying 35 FPS again.
+- The session-wide check requires at least five fresh game polls, 80% at or above 95% GPU use and at least two slow samples accounting for 20% or more of all polls. This also works on the slower fallback counter.
+
+If either check succeeds during a scored Display run, Auto keeps eligible Display on the next activation with the same setup. A later scored Display session with at least five polls can clear that preference. Manual exclusions still take precedence. A GPU-bound game can still fall below the target.
 
 Auto can switch once during an activation between Eco, Windows and Fast Sharp. After at least 20 usable intervals, a poor trial can yield to a previously measured mode scoring at least 12 points higher. For Fast Sharp to Eco the margin falls to five points when queue gaps average at least one per interval and at least a quarter of samples fall below 90% of target. Windows scaling with a missing counter can yield to a capture mode after 20 silent intervals. Glide does not introduce Display mode or change monitor timing mid-session. Automatic switches can briefly expose the source window.
 

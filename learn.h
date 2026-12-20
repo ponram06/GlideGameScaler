@@ -24,7 +24,7 @@ struct Training
         int requested, applied, limiterError;
         PageTraffic pages;
         bool reclaiming;
-        bool directGpu, powerTransition;
+        bool directGpu, powerTransition, heavyScene;
     };
     struct Phase
     {
@@ -315,7 +315,9 @@ struct Training
         captureTenths = tenths(r.capture);
         if (settling && r.process > 0 && r.process < target * .5) ++powerDips;
         if (!settling && selected == int(ScaleMode::Display) && !handoff)
-            directLoad.add(gameGpu, r.process, target);
+            directLoad.add(gameGpu, r.process, target, second, directGpu);
+        else
+            directLoad.resetWindow();
         int requested = 0, applied = 0, error = 0;
         if (engaged)
         {
@@ -330,12 +332,14 @@ struct Training
                 // requesting the next one. Never wait in the renderer.
                 if (!error && requested == applied)
                     limiter->target = pacing.update(r.process > 0 ? r.process : r.effective,
-                                                   gameGpu >= 0 ? gameGpu : load, pace.queued, reclaiming, load,
+                                                   gameGpu >= 0 ? gameGpu : load, pace.queued,
+                                                   reclaiming || directLoad.inScene, load,
                                                    settling != 0, directGpu && r.process > 0 && gameGpu >= 0);
             }
         }
         rows.push_back({second, r, load, free, reads, battery, handoff ? int(ScaleMode::Windows) : selected,
-                        pace, gameGpu, requested, applied, error, traffic, reclaiming, directGpu, settling != 0});
+                        pace, gameGpu, requested, applied, error, traffic, reclaiming, directGpu, settling != 0,
+                        directLoad.inScene});
         light = pressure.update(r.effective, target, load, free);
         if (allowRescue && valid && !handoff && rescueMode < 0)
             rescueMode = bandit.rescue(selected, s, part.invalid, part.silent);
@@ -423,7 +427,7 @@ struct Training
             log << "Second,ProcessFramesPerSecond,Gpu3DPercent,AvailableMiB,GameReadMiBps,OnBattery,ModeId,"
                    "CaptureFPS,EffectiveFPS,Source,SubmitGaps65,QueueGaps,SubmitGaps100,GameGpu3DPercent,"
                    "RequestedLimit,RTSSProfileLimit,LimiterError,PagesInPerSec,PagesOutPerSec,ReclaimGuard,"
-                   "Game3DBusyMsPerSubmission,PowerTransition\n"
+                   "Game3DBusyMsPerSubmission,PowerTransition,HeavyGpuScene\n"
                 << fixed << setprecision(2);
             for (auto &s : rows)
             {
@@ -446,7 +450,7 @@ struct Training
                 // readings can span several frame-counter samples.
                 if (s.directGpu && s.rate.process > 0 && s.gameGpu >= 0)
                     log << 10.0 * s.gameGpu / s.rate.process;
-                log << ',' << s.powerTransition << '\n';
+                log << ',' << s.powerTransition << ',' << s.heavyScene << '\n';
             }
             log.close();
             if (log)

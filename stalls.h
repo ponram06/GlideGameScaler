@@ -120,13 +120,14 @@ struct StallLog
             captureLocal = glideLocal.load();
             captureShared = glideShared.load();
         }
+        int freshReads = -1;
         if (process)
         {
             IO_COUNTERS io{};
             if (GetProcessIoCounters(process.get(), &io))
             {
-                if (prevTick && now > prevTick && io.ReadTransferCount >= prevBytes)
-                    readRate = int((io.ReadTransferCount - prevBytes) * 1000.0 / ((now - prevTick) * 1048576.0));
+                if (prevTick && now > prevTick && now - prevTick <= 2500 && io.ReadTransferCount >= prevBytes)
+                    freshReads = int((io.ReadTransferCount - prevBytes) * 1000.0 / ((now - prevTick) * 1048576.0));
                 prevTick = now;
                 prevBytes = io.ReadTransferCount;
             }
@@ -135,7 +136,8 @@ struct StallLog
                 workingSet = int(mem.WorkingSetSize >> 20);
         }
         const int physical = availableMB.load(), commit = commitHeadroom.load();
-        const bool limited = reclaim.update(physical, traffic);
+        readRate = freshReads;
+        const bool limited = reclaim.update(physical, traffic, freshReads);
         reclaiming = limited;
         if (limited) ++reclaimIntervals;
         if (physical >= 0 && (minAvailable < 0 || physical < minAvailable))
@@ -327,6 +329,7 @@ struct StallLog
                     status << "\nGameGpuPolls=" << training.directLoad.polls
                            << "\nGameGpuSaturated=" << training.directLoad.saturated
                            << "\nGameGpuSlow=" << training.directLoad.slow
+                           << "\nGameGpuHeavyScenes=" << training.directLoad.scenes
                            << "\nGameGpuLimited=" << training.directLoad.constrained();
                 if (captureMs) writePhase("AfterSwitch", training.after);
                 status << "\nRatesSaved=" << int(training.ratesSaved);

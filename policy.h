@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 
@@ -100,17 +101,38 @@ struct Score
 struct DirectLoad
 {
     unsigned polls = 0, saturated = 0, slow = 0;
-    void add(int gameGpu, double fps, int target)
+    unsigned recent = 0, length = 0, lastSecond = 0, scenes = 0;
+    bool inScene = false;
+    void resetWindow()
     {
-        if (gameGpu < 0 || !(fps > 0) || target <= 0) return;
+        recent = length = 0;
+        inScene = false;
+    }
+    void add(int gameGpu, double fps, int target, unsigned second = 0, bool direct = false)
+    {
+        const bool valid = gameGpu >= 0 && gameGpu <= 100 && fps > 0 && fps <= 1000 && target > 0;
+        if (!valid || !direct || second <= lastSecond || second - lastSecond > 2) resetWindow();
+        if (!valid) return;
         ++polls;
-        if (gameGpu < 95) return;
-        ++saturated;
-        if (fps < .90 * target) ++slow;
+        const bool stressed = gameGpu >= 95 && fps < .90 * target;
+        saturated += gameGpu >= 95;
+        slow += stressed;
+        if (!direct) return;
+        // A long easy section must not mask sustained misses. Only aligned
+        // one-second readings qualify. Allow for integer timestamp rounding.
+        lastSecond = second;
+        recent = ((recent << 1) | unsigned(stressed)) & 1023u;
+        length = std::min(10u, length + 1);
+        if (!inScene && length == 10 && std::popcount(recent) >= 8)
+        {
+            inScene = true;
+            ++scenes;
+        }
+        if ((recent & 15u) == 0) inScene = false;
     }
     bool constrained() const
     {
-        return polls >= 5 && saturated * 5 >= polls * 4 && slow >= 2 && slow * 5 >= polls;
+        return scenes || (polls >= 5 && saturated * 5 >= polls * 4 && slow >= 2 && slow * 5 >= polls);
     }
 };
 

@@ -48,16 +48,16 @@ struct ReclaimGuard
 {
     unsigned recent = 0, quiet = 0;
     bool active = false;
-    bool update(int freeMiB, PageTraffic pages)
+    bool update(int freeMiB, PageTraffic pages, int gameReadsMiB = -1)
     {
-        // Two of the last three intervals must show both low available
-        // memory and substantial traffic. Ignore a single streaming burst.
+        // Usually wait for two intervals. A large game read coinciding with
+        // low RAM and substantial page traffic can precede a stall by <1 s.
         const bool pressure = freeMiB >= 0 && freeMiB < 1536 &&
                               (pages.in >= 2048 || pages.out >= 512);
         recent = ((recent << 1) | unsigned(pressure)) & 7;
         if (pressure) quiet = 0;
         else if (quiet < 6) ++quiet;
-        if (recent & (recent - 1)) active = true;
+        if ((recent & (recent - 1)) || (pressure && gameReadsMiB >= 64)) active = true;
         if (quiet >= 6) active = false;
         return active;
     }
