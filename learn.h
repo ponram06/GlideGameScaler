@@ -39,7 +39,7 @@ struct Training
     mutex gate;
     bool enabled = false, closed = false, valid = true, counterReady = false, exhausted = false;
     int base = 0, selected = 0, target = 30, power = -1, policy = 0;
-    int syncedLimit = 0;
+    int syncedLimit = 0, renderPercent = 0;
     int lastPower = -1;
     unsigned settling = 0, powerDips = 0;
     void observePower(int battery)
@@ -137,6 +137,32 @@ struct Training
         }
     }
 
+    // A smaller internal render size must earn its own scores. Preserve
+    // explicit mode exclusions across the two settings.
+    void loadRenderProfile()
+    {
+        if (renderPercent != 70) { load(); return; }
+        load();
+        const auto unpaced = bandit;
+        if (limitPid)
+        {
+            auto original = context;
+            context += L"-dynamic35";
+            load();
+            context = original;
+        }
+        auto regular = bandit;
+        bandit = {};
+        context += L"-render70";
+        load();
+        for (int i = 0; i < 6; ++i)
+            if ((regular.modes[i].blocked && !regular.modes[i].automaticBlock) ||
+                (unpaced.modes[i].blocked && !unpaced.modes[i].automaticBlock))
+            {
+                bandit.modes[i].blocked = true;
+                bandit.modes[i].automaticBlock = false;
+            }
+    }
     bool saveArm() { return saveArm(selected); }
     bool saveArm(int mode)
     {
@@ -178,7 +204,7 @@ struct Training
         if (enabled)
         {
             rows.reserve(256);
-            load();
+            loadRenderProfile();
             if (limitPid)
             {
                 // Start from known choices, preserving exclusions. Don't let
@@ -305,7 +331,7 @@ struct Training
                 if (!error && requested == applied)
                     limiter->target = pacing.update(r.process > 0 ? r.process : r.effective,
                                                    gameGpu >= 0 ? gameGpu : load, pace.queued, reclaiming, load,
-                                                   settling != 0);
+                                                   settling != 0, directGpu && r.process > 0 && gameGpu >= 0);
             }
         }
         rows.push_back({second, r, load, free, reads, battery, handoff ? int(ScaleMode::Windows) : selected,
@@ -377,6 +403,7 @@ struct Training
                 summary = wstring(modeName(id)) + L"  /  " + to_wstring(rounded / 10) + L"." +
                           to_wstring(rounded % 10) +
                           ((savedAfter || !captures()) ? L" process FPS" : L" effective FPS");
+                if (renderPercent) summary += L" at " + to_wstring(renderPercent) + L"%";
                 if (part.fallback) summary += L" (capture fallback)";
                 if (policy == 2)
                 {

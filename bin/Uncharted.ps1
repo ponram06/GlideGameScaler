@@ -31,8 +31,8 @@ if($visuals){
  $values=[ordered]@{
   Brightness='60.000000'
   VSync=1
-  RenderScaleMenuValue=$(if($detail){'2.000000'}else{'3.000000'})
-  RenderScaleUserValue=$(if($detail){'2.000000'}else{'3.000000'})
+  RenderScaleMenuValue=$(if($detail){'4.000000'}else{'3.000000'})
+  RenderScaleUserValue=$(if($detail){'4.000000'}else{'3.000000'})
   PostResizeResolutionScalar=$(if($detail){'0.800000'}else{'0.700000'})
  }
  if($Action -ne 'RestoreVisuals' -and

@@ -28,7 +28,7 @@ struct DynamicRate
                total + game * (fps < 35 ? (35 - fps) / fps : 0.) <= 98;
     }
     int update(double fps, int gpu, unsigned delays, bool reclaiming = false, int total = -1,
-               bool powerTransition = false)
+               bool powerTransition = false, bool aligned = false)
     {
         ++age;
         if (!(fps > 0 && fps <= 300))
@@ -46,12 +46,17 @@ struct DynamicRate
             probing = false;
             return cap;
         }
-        bool heavy = fps < cap - 3 || delays >= 2 || reclaiming;
+        // Only react early to a fresh, paired process and 3D interval.
+        // At 30 ms per frame, 35 FPS needs 105% of this engine. A severe
+        // miss already exceeds the 30 FPS budget, so stop the trial now.
+        const bool strained = aligned && cap == 35 && gpu >= 95 && gpu >= 3 * fps;
+        const bool overBudget = strained && gpu > (100. / 30) * fps;
+        bool heavy = fps < cap - 3 || delays >= 2 || reclaiming || strained;
         weak = heavy ? weak + 1 : 0;
         const bool room = canRaise(fps, gpu, total);
         stable = fps >= cap - 1.5 && !delays && !reclaiming && (cap == 35 || room) ? stable + 1 : 0;
         if (!cap) cap = fps < 32 || reclaiming || !room ? 30 : 35;
-        else if (age >= 3 && weak >= 2 && cap == 35)
+        else if (cap == 35 && (overBudget || (age >= 3 && weak >= 2)))
         {
             if (probing && age <= 6 && backoff < 3) ++backoff;
             cap = 30;

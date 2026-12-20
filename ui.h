@@ -398,6 +398,8 @@ struct PanelUi
             if (pending) help = L"Switch to your game within 30 seconds. Alt+Tab stops scaling.";
             else if (!selected) help = L"Choose a running game, an EXE or a folder.";
             else if (!shortcut) help = L"F8 is busy. Open the game, then click Start scaling and switch back.";
+            else if (!gameOpen && renderTrial::supported(pathName))
+                help = L"Press F8 in game. Shift-click Launch game for a one-time 70% test.";
             else if (autoWatch) help = L"Auto-Watch starts scaling when you switch to the game. F8 stops it.";
             else help = L"Use windowed mode. Press F8 in the game to start or stop scaling.";
             text(22,325,516,27,help,fmtSmallCenter.get(),ink);

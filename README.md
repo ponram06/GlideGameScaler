@@ -22,6 +22,8 @@ The controller starts at 30 FPS when memory is tight or the selected mode has a 
 
 On an AC/battery switch, Glide pauses cap adjustments for five samples. Five missing frame readings still release the limit. A mixed-power run is excluded from learning. The CSV flags these intervals with `PowerTransition` and the final summary counts positive process readings below half the target in them as `PowerTransitionDips`. Check the power connection if these coincide with freezes. This timing alone cannot establish the cause.
 
+During a 35 FPS trial, a fresh paired reading of at least 95% game GPU use and over 33.3 ms of 3D work per submission returns the ceiling to 30 immediately. Repeated samples at 30 ms or more also count as heavy. This rule uses direct game readings only. The limiter cannot make a GPU-bound frame render faster.
+
 ## Memory pressure during play
 
 Display mode lowers Glide's own memory priority during normal play and restores it on exit. This lets Windows favor other processes when reclaiming memory. Glide never empties the game's working set or changes the page file. Display mode also defers routine diagnostic writes for up to 45 seconds during pressure and saves the final session on stop.
@@ -110,6 +112,16 @@ The switch may briefly expose the source window. Windows scaling has different p
 **HUD** shows capture and submission rates for shader modes. Neither rate proves how many unique frames reached the monitor. Anti-Shimmer uses a clamped prior frame. Scenery Boost adjusts color and contrast. Effects may be bypassed when overloaded.
 
 ## Optional Uncharted 4 graphics preset
+
+### One-launch render test
+
+With the game closed, select `u4.exe` in Glide. **Shift-click Launch game** and confirm the one-time 70% test. Press **F8** as usual and replay a section you know. A normal launch leaves the scale alone. The test supports the observed 80% SDR configuration with FSR 2 and DLSS off. At 1280×720 the expected internal size changes from 1024×576 to 896×504. That is 23.4% fewer internal pixels. Fine details can soften. This does not predict a specific FPS increase or latency change.
+
+Glide saves `screeninfo.cfg.glide-trial80` alongside the game settings, edits only the three scale fields and waits for the game process to exit before restoring them. Use the normal launcher if the game requires a store client. A failed launch triggers restoration. If interrupted, close Uncharted and Shift-click Launch game again to recover. The helper refuses to overwrite unexpected scale values. Keep the backup until you have confirmed the in-game settings.
+
+The 70% setting has separate learning scores. Compare `ConfiguredRenderPercent` (0 means unknown), `ProcessFPS` and `Below90PercentTarget` in session summaries. The configured scale is read from disk at F8. Confirm it in the game menu. `GameVolumeFreeMiBAtStart` and `DefaultShaderVolumeFreeMiBAtStart` record space available on the game and default shader cache volumes at activation. A value of -1 means unavailable. Custom cache locations are not detected. Glide never deletes shaders.
+
+### Graphics quality
 
 With the game closed, use the following commands from the Glide folder. Replace the example path with the directory containing u4.exe. The first command applies a custom profile with lower texture, shadow, reflection and ambient occlusion settings. The second command undoes it. These are alternatives.
 

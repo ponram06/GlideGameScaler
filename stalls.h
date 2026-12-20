@@ -47,6 +47,7 @@ struct StallLog
     ULONGLONG openedTick = 0;
     bool slowGpuPoll = false, finished = false;
     GameGpuMeter meter;
+    long long gameFreeMiB = -1, shaderFreeMiB = -1;
     atomic<unsigned> directGpuSamples{};
     unsigned busyPolls = 0; // owned by telemetry thread
     unsigned gpuInterval() const
@@ -285,6 +286,9 @@ struct StallLog
                    << "\nStallLogError=" << int(logError || logged != total)
                    << "\nSessionDurationMs=" << (tick - openedTick)
                    << "\nConfiguredSyncCap=" << training.syncedLimit
+                   << "\nConfiguredRenderPercent=" << training.renderPercent
+                   << "\nGameVolumeFreeMiBAtStart=" << gameFreeMiB
+                   << "\nDefaultShaderVolumeFreeMiBAtStart=" << shaderFreeMiB
                    << "\nDynamicRequested=" << int(training.limitPid != 0)
                    << "\nDisplayModeHz=" << displayRate.load()
                    << "\nGlideWorkingSetMiB=" << glideResident.load()

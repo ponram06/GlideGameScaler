@@ -42,6 +42,7 @@ using winrt::check_hresult;
 template <class T> using Ptr = winrt::com_ptr<T>;
 
 #include "display.h"
+#include "render_trial.h"
 #include "shaders.h"
 
 HWND panel, source;
@@ -1821,6 +1822,12 @@ void begin(HWND g, int rescue = -1)
         bool identified = !test && !pathName.empty() && !_wcsicmp(processPath(g).c_str(), pathName.c_str());
         if (identified)
             log->training.syncedLimit = syncedFrameLimit(pathName);
+        if (identified && renderTrial::supported(pathName))
+        {
+            log->training.renderPercent = renderTrial::percent(renderTrial::read(renderTrial::settings(pathName)));
+            log->gameFreeMiB = renderTrial::freeMiB(fs::path(pathName).parent_path());
+            log->shaderFreeMiB = renderTrial::defaultCacheFreeMiB();
+        }
         log->attachGame(g, (identified && learning && !benchmark) || soak);
         if (identified && dynamicEnabled && learning == 2 && !benchmark && !log->training.syncedLimit &&
             limiterReady())
@@ -2222,6 +2229,18 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
                 break;
             if (pathName.empty())
                 browse(false);
+            else if ((GetKeyState(VK_SHIFT) & 0x8000) && renderTrial::supported(pathName))
+            {
+                auto args = L"--render-trial \"" + pathName + L"\"";
+                if ((INT_PTR)ShellExecute(w, L"open", (home / L"Glide.exe").c_str(), args.c_str(),
+                                          home.c_str(), SW_SHOWNORMAL) <= 32)
+                    statusLine = L"Could not start the render test.";
+                else
+                {
+                    launchUntil = GetTickCount64() + 8000;
+                    statusLine.clear();
+                }
+            }
             else if ((INT_PTR)ShellExecute(w, L"open", pathName.c_str(), nullptr,
                                            fs::path(pathName).parent_path().c_str(), SW_SHOWNORMAL) <= 32)
                 statusLine = L"Launch failed. Open through your launcher, then press F8.";
@@ -2591,6 +2610,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     wstring argStr = (argc > 1 && argv[1]) ? argv[1] : L"";
+    if (argStr == L"--render-trial" && argc == 3)
+    {
+        fs::path game(argv[2]);
+        LocalFree(argv);
+        int result = renderTrial::run(game);
+        uninit_apartment();
+        return result;
+    }
     if (argStr == L"--test-learning")
     {
         if (argv)
