@@ -59,9 +59,6 @@ struct Library
         const int keepPolicy = learning;
         resetDefaults();
         learning = keepPolicy;
-        wstring fn = path.empty() ? L"" : fs::path(path).filename().wstring();
-        for (auto &ch : fn)
-            ch = towlower(ch);
         // Eco keeps presentation buffers close to source size and avoids per-pixel shader passes.
         scaleMode = integrated ? ScaleMode::Eco : ScaleMode::FSR1;
         sceneryBoost = !integrated;
@@ -71,8 +68,9 @@ struct Library
         showHud = !integrated;
         adaptive = false;
         targetFps = integrated ? defaultTargetFps() : (displayHz >= 110 ? 60 : 45);
-        if (fn == L"u4.exe" || fn == L"u4-l.exe" || fn == L"tll.exe" || fn == L"tll-l.exe")
+        if (isUnchartedCollection(path))
         {
+            if (integrated) scaleMode = ScaleMode::Display;
             sharpLevel = 1;
             sceneryBoost = !integrated;
             gameBoost = true;
@@ -84,6 +82,8 @@ struct Library
     {
         pathName = path;
         resetDefaults();
+        // Preserve explicit modes below. New iGPU profiles avoid a second render pass.
+        if (integrated && isUnchartedCollection(path)) scaleMode = ScaleMode::Display;
         if (!file.empty())
         {
             int m = GetPrivateProfileInt(key().c_str(), L"ModeV2", -1, file.c_str());

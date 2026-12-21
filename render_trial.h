@@ -10,14 +10,18 @@ inline long long freeMiB(const fs::path &dir)
     return GetDiskFreeSpaceExW(dir.c_str(), &free, nullptr, nullptr) ?
            static_cast<long long>(free.QuadPart >> 20) : -1;
 }
-inline long long defaultCacheFreeMiB()
+inline fs::path cacheFolder(const fs::path &root, const fs::path &exe)
+{
+    return root / L"Naughty Dog" / (isLostLegacy(exe) ? L"TheLostLegacy" : L"Uncharted4") / L"psolibs";
+}
+inline long long defaultCacheFreeMiB(const fs::path &exe)
 {
     PWSTR data = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramData, KF_FLAG_DONT_VERIFY, nullptr, &data)))
         return -1;
     fs::path folder(data);
     CoTaskMemFree(data);
-    return freeMiB(folder / L"Naughty Dog" / L"Uncharted4" / L"psolibs");
+    return freeMiB(cacheFolder(folder, exe));
 }
 inline bool supported(const fs::path &exe)
 {

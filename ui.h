@@ -365,6 +365,8 @@ struct PanelUi
             auto name = fs::path(pathName).stem().wstring();
             if (!_wcsicmp(name.c_str(),L"u4") || !_wcsicmp(name.c_str(),L"u4-l"))
                 name = L"Uncharted 4";
+            else if (isLostLegacy(pathName))
+                name = L"The Lost Legacy";
             landscape();
             rt->DrawBitmap(vista.get(), {24,74,536,246});
             roundBox(24,74,512,172,16,0,border,0.f);

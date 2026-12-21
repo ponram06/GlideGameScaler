@@ -53,6 +53,16 @@ struct StallLog
     long long gameFreeMiB = -1, shaderFreeMiB = -1;
     atomic<unsigned> directGpuSamples{};
     unsigned busyPolls = 0; // owned by telemetry thread
+    ULONGLONG lastFootprint = 0;
+    bool needFootprint(ULONGLONG now)
+    {
+        // Display creates no capture surfaces. Only its periodic report
+        // consumes these self-memory counters, never the pacing controller.
+        if (mode == ScaleMode::Display && !benchmark && lastFootprint &&
+            now - lastFootprint < 15000) return false;
+        lastFootprint = now;
+        return true;
+    }
     unsigned gpuInterval() const
     {
         return mode == ScaleMode::Display && busyPolls >= 3 ? 5900 : 2900;
@@ -105,17 +115,21 @@ struct StallLog
     {
         const auto now = GetTickCount64();
         if (gameGpu >= 0) busyPolls = gameGpu >= 95 ? min(3u, busyPolls + 1) : 0;
-        PROCESS_MEMORY_COUNTERS self{};
-        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &self, sizeof(self)))
-            glideResident = int(self.WorkingSetSize >> 20);
-        if (adapter)
+        const bool footprint = needFootprint(now);
+        if (footprint)
         {
-            auto usage = [&](DXGI_MEMORY_SEGMENT_GROUP group) {
-                DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-                return SUCCEEDED(adapter->QueryVideoMemoryInfo(0, group, &info)) ? int(info.CurrentUsage >> 20) : -1;
-            };
-            glideLocal = usage(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
-            glideShared = usage(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+            PROCESS_MEMORY_COUNTERS self{};
+            if (K32GetProcessMemoryInfo(GetCurrentProcess(), &self, sizeof(self)))
+                glideResident = int(self.WorkingSetSize >> 20);
+            if (adapter)
+            {
+                auto usage = [&](DXGI_MEMORY_SEGMENT_GROUP group) {
+                    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                    return SUCCEEDED(adapter->QueryVideoMemoryInfo(0, group, &info)) ? int(info.CurrentUsage >> 20) : -1;
+                };
+                glideLocal = usage(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
+                glideShared = usage(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+            }
         }
         if (mode == ScaleMode::Eco && frames > 0 && !captureMs.load())
         {
@@ -135,7 +149,7 @@ struct StallLog
                 prevBytes = io.ReadTransferCount;
             }
             PROCESS_MEMORY_COUNTERS mem{};
-            if (K32GetProcessMemoryInfo(process.get(), &mem, sizeof(mem)))
+            if (footprint && K32GetProcessMemoryInfo(process.get(), &mem, sizeof(mem)))
                 workingSet = int(mem.WorkingSetSize >> 20);
         }
         const int physical = availableMB.load(), commit = commitHeadroom.load();

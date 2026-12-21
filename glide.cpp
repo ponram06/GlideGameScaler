@@ -1866,7 +1866,8 @@ void begin(HWND g, int rescue = -1)
         log->attachGame(g, (identified && learning && !benchmark) || soak);
         if (identified)
             log->training.syncedLimit = syncedFrameLimit(pathName);
-        if (identified && renderTrial::supported(pathName))
+        // Read both campaigns. Only the explicit U4 trial can edit the shared file.
+        if (identified && isUnchartedCollection(pathName))
         {
             const auto cfg = renderTrial::settings(pathName);
             const auto settings = renderTrial::read(cfg);
@@ -1890,7 +1891,7 @@ void begin(HWND g, int rescue = -1)
                 }
             }
             log->gameFreeMiB = renderTrial::freeMiB(fs::path(pathName).parent_path());
-            log->shaderFreeMiB = renderTrial::defaultCacheFreeMiB();
+            log->shaderFreeMiB = renderTrial::defaultCacheFreeMiB(pathName);
         }
         if (identified && dynamicEnabled && learning == 2 && !benchmark && !log->training.syncedLimit &&
             limiterReady())

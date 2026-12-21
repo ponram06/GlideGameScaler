@@ -99,6 +99,13 @@ inline int testLearning(const fs::path &dir)
     VERIFY(dynamic.cap == 30);
     for(int i=0;i<5;++i) dynamic.update(-1, 100, 0);
     VERIFY(dynamic.cap == 0 && dynamic.update(40, 60, 0) == 35);
+    DynamicRate afterPause;
+    afterPause.start(true);
+    for (int i = 0; i < 5; ++i) afterPause.update(-1, 0, 0);
+    VERIFY(afterPause.update(1.97, 13, 0) == 0);
+    VERIFY(afterPause.update(14.76, 91, 0) == 0);
+    VERIFY(afterPause.update(28, 100, 0) == 0);
+    VERIFY(afterPause.update(29, 96, 0) == 30);
     LimitState mock{};
     mock.ready = 1;
     mock.heartbeat = LONG(GetTickCount());
@@ -147,6 +154,25 @@ inline int testLearning(const fs::path &dir)
     Library library;
     library.file = dir / L"profiles.ini";
     integrated = true;
+    library.select(L"A\\tll.exe");
+    VERIFY(scaleMode == ScaleMode::Display && learning == 2 && !adaptive);
+    scaleMode = ScaleMode::Windows;
+    library.save();
+    library.select(L"A\\tll.exe");
+    VERIFY(scaleMode == ScaleMode::Windows);
+    library.select(L"A\\u4.exe");
+    VERIFY(scaleMode == ScaleMode::Display);
+    {
+        StallLog monitor;
+        monitor.mode = ScaleMode::Display;
+        VERIFY(monitor.needFootprint(1000) && !monitor.needFootprint(15999));
+        VERIFY(monitor.needFootprint(16000));
+        monitor.benchmark = true;
+        VERIFY(monitor.needFootprint(17000));
+        monitor.benchmark = false;
+        monitor.mode = ScaleMode::Eco;
+        VERIFY(monitor.needFootprint(18000));
+    }
     library.select(L"A\\game.exe");
     VERIFY(learning == 2 && scaleMode == ScaleMode::Eco && targetFps == 30 && ecoGuard && !autoWatch);
     auto section = library.key();
@@ -196,6 +222,10 @@ inline int testLearning(const fs::path &dir)
     const string detail = "FSR2=0\r\nDLSS=0\r\nHDRRendering=0\r\nRenderScaleMenuValue=4.000000\r\n"
                           "RenderScaleUserValue=4.000000\r\nVSync=1\r\nPostResizeResolutionScalar=0.800000";
     VERIFY(renderTrial::supported(dir / "U4.exe") && !renderTrial::supported(dir / "game.exe"));
+    VERIFY(isUnchartedCollection(dir / "TLL.exe") && isLostLegacy(dir / "TLL-L.exe"));
+    VERIFY(!isUnchartedCollection(dir / "other-tll.exe") && !renderTrial::supported(dir / "tll.exe"));
+    VERIFY(renderTrial::cacheFolder(dir, "tll.exe") == dir / "Naughty Dog" / "TheLostLegacy" / "psolibs");
+    VERIFY(renderTrial::cacheFolder(dir, "u4.exe") == dir / "Naughty Dog" / "Uncharted4" / "psolibs");
     VERIFY(renderTrial::percent(detail) == 80);
     VERIFY(renderTrial::percent(detail + "\nFSR2=0") == 0);
     VERIFY(renderTrial::convert("FSR2=1\n" + detail, false).empty());
@@ -205,6 +235,7 @@ inline int testLearning(const fs::path &dir)
     VERIFY(renderTrial::exchangeScale(cfg, false));
     auto reduced = renderTrial::read(cfg);
     VERIFY(renderTrial::percent(reduced) == 70);
+    VERIFY(renderTrial::percent(renderTrial::read(renderTrial::settings(dir / "tll.exe"))) == 70);
     VERIFY(renderTrial::read(renderTrial::backup(cfg)) == detail);
     VERIFY(!renderTrial::exchangeScale(cfg, false));
     ofstream(cfg, ios::binary | ios::app) << "\r\nWindowX=12";
@@ -216,11 +247,13 @@ inline int testLearning(const fs::path &dir)
     VERIFY(!renderTrial::exchangeScale(cfg, true) && fs::exists(renderTrial::backup(cfg)));
     ofstream(cfg) << "VSync=1\nFPSLimit=1\n";
     VERIFY(syncedFrameLimit(dir / "u4.exe") == 30);
+    VERIFY(syncedFrameLimit(dir / "tll.exe") == 30);
     VERIFY(!syncedFrameLimit(dir / "other.exe"));
     ofstream(cfg) << "VSync=0\nFPSLimit=1\n";
     VERIFY(!syncedFrameLimit(dir / "u4.exe"));
     ofstream(cfg) << "VSync=1\nFPSLimit=0\n";
     VERIFY(!syncedFrameLimit(dir / "u4.exe"));
+    VERIFY(!syncedFrameLimit(dir / "tll.exe"));
     DEVMODEW desktop{}, candidate{};
     const string normal720 = "DisplayMode=0\nAspectRatioMode=2\nResolutionWidth=1280\nResolutionHeight=720\n";
     const string desktop1171 = "DisplayMode=0\nAspectRatioMode=2\nResolutionWidth=1920\nResolutionHeight=1171\n";
@@ -233,7 +266,21 @@ inline int testLearning(const fs::path &dir)
     VERIFY(!DisplaySession::desktopSized({1920,1200},{1920,1200}));
     VERIFY(!DisplaySession::desktopSized({1600,900},{1920,1200}));
     // Exercise real non-client margins without showing a window or switching monitors.
-    HWND fixture = CreateWindowExW(0, L"STATIC", L"Glide geometry test", WS_OVERLAPPEDWINDOW,
+    // The real desktop may already be at 720p. Permit the hidden fixture
+    // to emulate a larger desktop without changing the user's video mode.
+    WNDCLASSW geometry{};
+    geometry.hInstance = GetModuleHandleW(nullptr);
+    geometry.lpszClassName = L"GlideHiddenGeometryFixture";
+    geometry.lpfnWndProc = [](HWND w, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+        if (msg == WM_GETMINMAXINFO)
+        {
+            reinterpret_cast<MINMAXINFO *>(lp)->ptMaxTrackSize = {4096, 4096};
+            return 0;
+        }
+        return DefWindowProcW(w, msg, wp, lp);
+    };
+    VERIFY(RegisterClassW(&geometry));
+    HWND fixture = CreateWindowExW(0, geometry.lpszClassName, L"Glide geometry test", WS_OVERLAPPEDWINDOW,
                                    60, 60, 920, 620, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     VERIFY(fixture && !IsWindowVisible(fixture));
     DWORD owner = GetCurrentProcessId();
@@ -248,6 +295,7 @@ inline int testLearning(const fs::path &dir)
     VERIFY(DisplaySession::restoreWindow(fixture, owner, oldOuter, oldClient));
     VERIFY(GetClientRect(fixture, &checkClient) && EqualRect(&oldClient, &checkClient));
     VERIFY(!IsWindowVisible(fixture) && DestroyWindow(fixture));
+    VERIFY(UnregisterClassW(geometry.lpszClassName, geometry.hInstance));
     desktop.dmDisplayFrequency = 144;
     desktop.dmPelsWidth = 1280;
     desktop.dmPelsHeight = 720;

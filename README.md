@@ -10,7 +10,9 @@ Glide is a native Windows 11 x64 scaler for smaller, windowed SDR games. It runs
 
 **Advanced** contains scaling modes, learning, target FPS, game settings, Auto Tune, benchmarks and the tray shortcut. Select a game to see its settings. Use Tab and Shift+Tab to move between controls, then Enter or Space to activate one. Settings and recent paths stay in `%LOCALAPPDATA%/GlideGameScaler/profiles.ini`.
 
-For Uncharted 4, try 1280×720 windowed, 16:9 and Low graphics. Let shaders finish. Compare 80% render scale for detail with 70% for speed. Try V-Sync if the image tears. Turn scaling off for menus if the cursor is misaligned.
+For Uncharted 4 and The Lost Legacy, try 1280×720 windowed, 16:9 and Low graphics. Let shaders finish. Try V-Sync if the image tears. Turn scaling off for menus if the cursor is misaligned.
+
+On integrated GPUs, new profiles for both campaigns start in Display mode. Existing mode choices are preserved. F8 reads the shared display settings and checks the selected game's shader volume. It leaves render scale and shader files untouched. Each executable has its own learning history. When moving from an older build, Lost Legacy runs at a recognized 70% start a separate score history because earlier runs had unknown render scale. The optional Shift-click render test remains exclusive to u4.exe.
 
 ## Optional live frame limiter
 
@@ -20,7 +22,9 @@ Only `bin/Dynamic.ps1` requests elevation for the small GlideLimiter helper. App
 
 The controller starts at 30 FPS when memory is tight or the selected mode has a history of GPU saturation. Otherwise it starts at 35. After warmup it samples game submissions, falling back to capture when needed. Repeated slow samples, queue stalls or memory pressure lower the ceiling to 30. A 35 FPS trial requires steady delivery near 30. With GPU readings, game load must be at most 85% and predicted total load at 35 must stay at or below 98%. The estimate scales the game's 3D work with FPS and leaves other GPU work in place. Without GPU data, Glide waits longer. Failed probes increase the time between retries. Glide saves the retry setting locally after an eligible session. A cap cannot raise low FPS, and pacing may affect input latency.
 
-On an AC/battery switch, Glide pauses cap adjustments for five samples. Five missing frame readings still release the limit. A mixed-power run is excluded from learning. The CSV flags these intervals with `PowerTransition` and the final summary counts positive process readings below half the target in them as `PowerTransitionDips`. Check the power connection if these coincide with freezes. This timing alone cannot establish the cause.
+On an AC/battery switch, Glide pauses cap adjustments for five samples. Five missing frame readings still release the limit. After release, Glide waits for a valid rate of at least 28.5 FPS before asking RTSS to set a cap again. This avoids a profile write while the game is recovering at low FPS. A mixed-power run is excluded from learning. The CSV flags these intervals with `PowerTransition` and the final summary counts positive process readings below half the target in them as `PowerTransitionDips`. Check the power connection if these coincide with freezes. This timing alone cannot establish the cause.
+
+During ordinary Display sessions, Glide checks its GPU memory and process working sets every 15 seconds. Frame rates, system memory pressure, page traffic and the direct GPU meter keep their usual sampling intervals. Benchmark and capture modes retain the original memory sampling frequency.
 
 During a 35 FPS trial, a fresh paired reading of at least 95% game GPU use and over 33.3 ms of 3D work per submission returns the ceiling to 30 immediately. Repeated samples at 30 ms or more also count as heavy. This rule uses direct game readings only. The limiter cannot make a GPU-bound frame render faster.
 

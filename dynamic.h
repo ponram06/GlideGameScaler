@@ -34,7 +34,11 @@ struct DynamicRate
         if (!(fps > 0 && fps <= 300))
         {
             stable = weak = 0;
-            if (++missing >= 5) cap = 0;
+            if (++missing >= 5)
+            {
+                cap = age = 0;
+                probing = false;
+            }
             return cap;
         }
         missing = 0;
@@ -46,9 +50,15 @@ struct DynamicRate
             probing = false;
             return cap;
         }
-        // Only react early to a fresh, paired process and 3D interval.
-        // At 30 ms per frame, 35 FPS needs 105% of this engine. A severe
-        // miss already exceeds the 30 FPS budget, so stop the trial now.
+        // A loading pause can end with just one or two submitted frames.
+        // Do not rewrite the RTSS profile on that first partial interval.
+        // A 30 FPS ceiling cannot help until the game gets close to it.
+        if (!cap && fps < 28.5)
+        {
+            weak = stable = age = 0;
+            return 0;
+        }
+        // At 30 ms per frame, 35 FPS needs 105% of this engine.
         const bool strained = aligned && cap == 35 && gpu >= 95 && gpu >= 3 * fps;
         const bool overBudget = strained && gpu > (100. / 30) * fps;
         bool heavy = fps < cap - 3 || delays >= 2 || reclaiming || strained;

@@ -15,11 +15,22 @@ inline UINT letterboxBands(SIZE canvas, LONG width, LONG height, D3D11_RECT (&ou
 #include <filesystem>
 #include <fstream>
 
+// Both campaigns use the same display settings but separate shader stores.
+inline bool isLostLegacy(const std::filesystem::path &exe)
+{
+    auto name = exe.filename().wstring();
+    return !_wcsicmp(name.c_str(), L"tll.exe") || !_wcsicmp(name.c_str(), L"tll-l.exe");
+}
+inline bool isUnchartedCollection(const std::filesystem::path &exe)
+{
+    auto name = exe.filename().wstring();
+    return !_wcsicmp(name.c_str(), L"u4.exe") || !_wcsicmp(name.c_str(), L"u4-l.exe") || isLostLegacy(exe);
+}
+
 // A Glide target alone is not a game limiter.
 inline int syncedFrameLimit(const std::filesystem::path &exe)
 {
-    auto name = exe.filename().wstring();
-    if (_wcsicmp(name.c_str(), L"u4.exe") && _wcsicmp(name.c_str(), L"u4-l.exe")) return 0;
+    if (!isUnchartedCollection(exe)) return 0;
     auto file = exe.parent_path() / L"Uncharted4_data" / L"screeninfo.cfg";
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec) || std::filesystem::file_size(file, ec) > 65536 || ec)
