@@ -1,5 +1,6 @@
 #pragma once
 #include "policy.h"
+#include "workload.h"
 
 inline const wchar_t *modeName(int id)
 {
@@ -40,6 +41,11 @@ struct Training
     bool enabled = false, closed = false, valid = true, counterReady = false, exhausted = false;
     int base = 0, selected = 0, target = 30, power = -1, policy = 0;
     int syncedLimit = 0, renderPercent = 0;
+    Workload workload;
+    wstring workloadSection;
+    int pageCut = 0;
+    unsigned priorRuns = 0;
+    bool priorSaturated = false, workloadSaved = false;
     int lastPower = -1;
     unsigned settling = 0, powerDips = 0;
     void observePower(int battery)
@@ -58,7 +64,8 @@ struct Training
     {
         if (!limitPid || !enabled || !limiterReady()) return;
         engaged = true;
-        pacing.start(tight || bandit.modes[selected].gpuLimited);
+        pacing.start(tight || bandit.modes[selected].gpuLimited ||
+                     (priorSaturated && selected == int(ScaleMode::Display) && !bandit.modes[selected].runs));
         limiter->target = pacing.cap;
         limiter->pid = LONG(limitPid);
     }
@@ -205,6 +212,14 @@ struct Training
         if (enabled)
         {
             rows.reserve(256);
+            if (setting == 2 && guard && base == int(ScaleMode::Display) && power >= 0)
+            {
+                workloadSection = Workload::section(power,r.right,r.bottom);
+                workload.load(file,workloadSection);
+                priorRuns = workload.runs;
+                priorSaturated = workload.saturated();
+                pageCut = workload.threshold();
+            }
             loadRenderProfile();
             if (limitPid)
             {
@@ -238,7 +253,8 @@ struct Training
     int nextMode() const
     {
         const auto &display = bandit.modes[int(ScaleMode::Display)];
-        if (base == int(ScaleMode::Display) && display.gpuLimited && !display.blocked && !display.noSignal)
+        if (base == int(ScaleMode::Display) && (display.gpuLimited || (!display.runs && priorSaturated)) &&
+            !display.blocked && !display.noSignal)
             return base;
         // A native cap in Display mode can leave the game GPU-bound even with
         // no scaler running. Avoid adding untested capture work in that case.
@@ -470,6 +486,31 @@ struct Training
             if (log)
                 ratesSaved = MoveFileExW(tmp.c_str(), (folder / L"last-rates.csv").c_str(),
                                          MOVEFILE_REPLACE_EXISTING) != FALSE;
+            if (ratesSaved && scoreSaved && valid && good && !handoff && !workloadSection.empty() &&
+                selected == int(ScaleMode::Display))
+            {
+                Workload::Point previous{};
+                unsigned aligned = 0, full = 0;
+                for (auto &s : rows)
+                {
+                    if (s.powerTransition || s.limiterError || s.battery != power) return;
+                    if (!(s.rate.process > 0 && s.rate.process <= 300)) { previous = {}; continue; }
+                    Workload::Point p{s.second, round(s.rate.process*100.)/100., s.free, s.pages.in, s.pages.out};
+                    workload.pair(previous,p);
+                    previous = p;
+                    if (s.directGpu && s.gameGpu >= 0 && s.gameGpu <= 100)
+                    {
+                        ++aligned;
+                        full += s.gameGpu >= 95;
+                    }
+                }
+                if (aligned >= 20)
+                {
+                    ++workload.runs;
+                    workload.gpuRuns += full*5 >= aligned*4;
+                    workloadSaved = workload.save(file,workloadSection);
+                }
+            }
         }
         catch (...) {} // Optional diagnostics must never prevent restoration.
     }

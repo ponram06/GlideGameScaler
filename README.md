@@ -77,6 +77,24 @@ Auto can switch once during an activation between Eco, Windows and Fast Sharp. A
 
 Memory stops and cleanup errors no longer exclude a mode. A scaler failure can still exclude one. A successful scored Observe run clears new automatic exclusions. Manual Avoid choices and older exclusions with unknown origin remain in place until reset. An unmeasurable mode keeps its older scores but yields to measurable options.
 
+### Learning from earlier Display sessions
+
+With Auto and Eco Guard enabled, Glide keeps paging statistics for each executable, power source and game window size. It updates the counts after a scored Display run with at least 20 paired game GPU measurements. If three quarters of at least two runs spent 80% of those measurements at 95% GPU use or above, a fresh Display profile can start conservatively at 30 when the dynamic limiter is available. The normal 35 FPS headroom test still applies. Render-scale scores stay separate.
+
+The optional offline replay reads local archived sessions and rebuilds the counts from scratch. Close the game first. Run the following in PowerShell from the repository root with the actual game path and window dimensions.
+
+```powershell
+$game = 'D:\Games\Example\game.exe'
+$process = Start-Process .\bin\Glide.exe -ArgumentList ('--train-history "' + $game + '" 1280 720') -Wait -PassThru
+$process.ExitCode
+```
+
+Exit code 0 means at least one power profile was saved. Code 1 means no compatible history or an error. Running the same replay again replaces the counts. It leaves mode scores alone. Interrupted, mismatched, mixed-power and unscored runs are excluded. F8 reads the small local profile without scanning CSV files during play.
+
+When available RAM is below 1536 MiB, the learner compares page input plus output against the next process FPS reading. It looks for a fall of more than 30% to below 24 FPS from at least 15 FPS. It ignores missing readings and gaps longer than two seconds. After at least 120 eligible pairs and five drops across two or more runs, it picks the threshold with the highest F1 score among those covering at least 20 samples, three drops and twice the overall drop rate. These Windows counters include mapped files. They cannot identify the process responsible for a stall.
+
+Warnings postpone optional memory queries and periodic disk reports for 2.2 seconds. The first and final reports always run, with a 60-second maximum interval for periodic reports. A warning alone never changes graphics settings or the limiter. Check `PriorWorkloadRuns`, `PriorGpuSaturated`, `LearnedPageThreshold` (pages per second, zero if inactive), `PageWarnings`, `DeferredCheckpointPolls` and `WorkloadSaved` in the session report. A warning does not prove that a stall was prevented.
+
 ### Reading the counters
 
 Glide samples once per second after warmup. Built-in benchmarks bypass the learner. Each scored phase needs at least 20 usable intervals with stable power. Menus, multiple surfaces, shader compilation and different scenes can skew results.

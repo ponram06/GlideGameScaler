@@ -2674,6 +2674,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     wstring argStr = (argc > 1 && argv[1]) ? argv[1] : L"";
+    if (argStr == L"--train-history")
+    {
+        int result = 1;
+        try
+        {
+            gameLibrary.open();
+            if (argc == 5 && !gameLibrary.file.empty())
+            {
+                pathName = argv[2];
+                const int w = _wtoi(argv[3]), h = _wtoi(argv[4]);
+                if (fs::path(pathName).is_absolute() && w > 0 && h > 0)
+                {
+                    const auto model = modelFile(gameLibrary.file.parent_path(),gameLibrary.key());
+                    for (int power : {0,1})
+                        if (replayWorkload(model,power,w,h)) result = 0;
+                }
+            }
+        }
+        catch (...) {}
+        LocalFree(argv);
+        uninit_apartment();
+        return result;
+    }
     if (argStr == L"--render-trial" && argc == 3)
     {
         fs::path game(argv[2]);

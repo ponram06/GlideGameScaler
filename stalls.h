@@ -71,6 +71,8 @@ struct StallLog
     unsigned pressureSeconds = 0;
     ReclaimGuard reclaim;
     atomic<unsigned> reclaimIntervals{};
+    atomic<unsigned> pageWarnings{}, delayedReports{};
+    atomic<ULONGLONG> quietUntil{};
     atomic<bool> reclaiming{}, lowerMemoryPriority{};
     bool benchmark = false;
     bool tightStart = false, heapCleaned = false, pressureOverride = false;
@@ -115,7 +117,15 @@ struct StallLog
     {
         const auto now = GetTickCount64();
         if (gameGpu >= 0) busyPolls = gameGpu >= 95 ? min(3u, busyPolls + 1) : 0;
-        const bool footprint = needFootprint(now);
+        const int physical = availableMB.load(), commit = commitHeadroom.load();
+        const bool early = mode == ScaleMode::Display && !benchmark &&
+                           Workload::warn(training.pageCut, physical, traffic);
+        if (early)
+        {
+            ++pageWarnings;
+            quietUntil = now + 2200;
+        }
+        const bool footprint = now >= quietUntil.load() && needFootprint(now);
         if (footprint)
         {
             PROCESS_MEMORY_COUNTERS self{};
@@ -152,7 +162,6 @@ struct StallLog
             if (footprint && K32GetProcessMemoryInfo(process.get(), &mem, sizeof(mem)))
                 workingSet = int(mem.WorkingSetSize >> 20);
         }
-        const int physical = availableMB.load(), commit = commitHeadroom.load();
         readRate = freshReads;
         const bool limited = reclaim.update(physical, traffic, freshReads);
         reclaiming = limited;
@@ -250,6 +259,11 @@ struct StallLog
             const bool defer = mode == ScaleMode::Display && reclaiming.load();
             if (finished || (!reason && lastWrite && tick - lastWrite < (defer ? 45000u : 15000u)))
                 return;
+            if (!reason && lastWrite && tick < quietUntil.load() && tick - lastWrite < 60000u)
+            {
+                ++delayedReports;
+                return;
+            }
             if (reason)
                 finished = true;
             unsigned total;
@@ -323,6 +337,11 @@ struct StallLog
                    << "\nPressureModeOverride=" << pressureOverride
                    << "\nGlideMemoryPriorityLowered=" << lowerMemoryPriority.load()
                    << "\nReclaimIntervals=" << reclaimIntervals.load()
+                   << "\nPriorWorkloadRuns=" << training.priorRuns
+                   << "\nPriorGpuSaturated=" << training.priorSaturated
+                   << "\nLearnedPageThreshold=" << training.pageCut
+                   << "\nPageWarnings=" << pageWarnings.load()
+                   << "\nDeferredCheckpointPolls=" << delayedReports.load()
                    << "\nFallback=" << (captureMs.load() ? EcoPressure::name(requested.load()) : "none")
                    << "\nCapturePhaseMs=" << captureMs.load()
                    << "\nEnd=" << (reason ? reason : "active");
@@ -343,6 +362,7 @@ struct StallLog
                         status << '\n' << prefix << "EffectiveFPS=" << p.score.total / p.score.count;
                 };
                 writePhase("", training.primary);
+                status << "\nWorkloadSaved=" << training.workloadSaved;
                 status << "\nPowerTransitionDips=" << training.powerDips;
                 if (training.limitPid)
                     status << "\nRTSSProfileSamples=" << training.limitedSamples

@@ -6,6 +6,42 @@ inline int testLearning(const fs::path &dir)
     using namespace tune;
     fs::create_directories(dir);
 #define VERIFY(condition) do { if (!(condition)) return __LINE__; } while (false)
+    {
+        Workload fit;
+        fit.runs = fit.gpuRuns = 2;
+        fit.pair({1,30,900,40000,0},{4,5,900,2,0});
+        fit.pair({1,30,900,40000,0},{2,0,900,2,0});
+        fit.pair({1,30,2100,40000,0},{2,5,900,2,0});
+        VERIFY(!fit.all.samples && !fit.threshold());
+        for (int i=0;i<200;++i)
+            fit.pair({1,30,900,i<30?14000:10000,0},{2,i<6?10.:30.,900,0,0});
+        VERIFY(fit.all.samples==200 && fit.all.drops==6 && fit.threshold()==12288 && fit.saturated());
+        auto file = dir / L"memory-test.ini";
+        auto key = Workload::section(0,1280,720);
+        VERIFY(fit.save(file,key));
+        Workload copy;
+        VERIFY(!copy.load(file,Workload::section(1,1280,720)));
+        VERIFY(!copy.load(file,Workload::section(0,1920,1080)));
+        VERIFY(copy.load(file,key) && copy.threshold()==12288 && copy.saturated());
+        VERIFY(!Workload::warn(0,900,{40000,0}) && !Workload::warn(12288,900,{-1,20000}));
+        VERIFY(!Workload::warn(12288,1800,{40000,0}) && Workload::warn(12288,900,{12000,288}));
+        auto archive = dir / "sessions" / file.stem() / "one";
+        fs::create_directories(archive);
+        ofstream(archive/"last-session.txt") << "ScoreSaved=1\nRatesSaved=1\nEnd=stopped\nModeId=3\nPowerChanges=0\n"
+            "OnBattery=0\nDisplayStartClient=1280x720\nDisplayLastClient=1280x720\nDisplaySizeMismatch=0\nFallback=none\n";
+        ofstream rate(archive/"last-rates.csv");
+        rate << "Second,ProcessFramesPerSecond,Gpu3DPercent,AvailableMiB,GameReadMiBps,OnBattery,ModeId,"
+                "CaptureFPS,EffectiveFPS,Source,SubmitGaps65,QueueGaps,SubmitGaps100,GameGpu3DPercent,"
+                "RequestedLimit,RTSSProfileLimit,LimiterError,PagesInPerSec,PagesOutPerSec,ReclaimGuard,"
+                "Game3DBusyMsPerSubmission,PowerTransition,HeavyGpuScene\n";
+        for(int i=0;i<25;++i) rate << i << ",20,99,900,5,0,3,,20,process,0,0,0,99,30,30,0,512,0,0,49.50,0,0\n";
+        rate.close();
+        VERIFY(!replayWorkload(file,1,1280,720));
+        VERIFY(replayWorkload(file,0,1280,720) && replayWorkload(file,0,1280,720));
+        VERIFY(copy.load(file,key) && copy.runs==1 && copy.gpuRuns==1 && copy.all.samples==24);
+        ofstream(archive/"last-session.txt",ios::app) << "DisplaySizeMismatch=1\n";
+        VERIFY(!replayWorkload(file,0,1280,720));
+    }
     // Test profile selection as used by F8, isolated from the user's library.
     VERIFY(!hotkeyTarget(L"ChatGPT.EXE", L"", false));
     VERIFY(!hotkeyTarget(L"", L"u4.exe", false));
