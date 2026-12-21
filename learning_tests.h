@@ -222,6 +222,32 @@ inline int testLearning(const fs::path &dir)
     ofstream(cfg) << "VSync=1\nFPSLimit=0\n";
     VERIFY(!syncedFrameLimit(dir / "u4.exe"));
     DEVMODEW desktop{}, candidate{};
+    const string normal720 = "DisplayMode=0\nAspectRatioMode=2\nResolutionWidth=1280\nResolutionHeight=720\n";
+    const string desktop1171 = "DisplayMode=0\nAspectRatioMode=2\nResolutionWidth=1920\nResolutionHeight=1171\n";
+    VERIFY(renderTrial::known720Window(normal720, ""));
+    VERIFY(renderTrial::known720Window(desktop1171, normal720));
+    VERIFY(!renderTrial::known720Window(desktop1171, ""));
+    VERIFY(!renderTrial::known720Window("DisplayMode=1\n" + desktop1171, normal720));
+    VERIFY(DisplaySession::desktopSized({1920,1171},{1920,1200}));
+    VERIFY(!DisplaySession::desktopSized({1920,1080},{1920,1200}));
+    VERIFY(!DisplaySession::desktopSized({1920,1200},{1920,1200}));
+    VERIFY(!DisplaySession::desktopSized({1600,900},{1920,1200}));
+    // Exercise real non-client margins without showing a window or switching monitors.
+    HWND fixture = CreateWindowExW(0, L"STATIC", L"Glide geometry test", WS_OVERLAPPEDWINDOW,
+                                   60, 60, 920, 620, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    VERIFY(fixture && !IsWindowVisible(fixture));
+    DWORD owner = GetCurrentProcessId();
+    RECT oldOuter{}, oldClient{}, checkClient{};
+    VERIFY(GetWindowRect(fixture, &oldOuter) && GetClientRect(fixture, &oldClient));
+    VERIFY(!DisplaySession::place(fixture, owner + 1, {0,0}, {1920,1171}));
+    VERIFY(DisplaySession::place(fixture, owner, {-100,0}, {1920,1171}));
+    VERIFY(GetClientRect(fixture, &checkClient) && checkClient.right == 1920 && checkClient.bottom == 1171);
+    VERIFY(DisplaySession::recoverDesktopSize(fixture, owner, {0,0,1920,1200}) == DisplaySession::Recovery::Corrected);
+    VERIFY(GetClientRect(fixture, &checkClient) && checkClient.right == 1280 && checkClient.bottom == 720);
+    VERIFY(DisplaySession::recoverDesktopSize(fixture, owner, {0,0,1920,1200}) == DisplaySession::Recovery::Skipped);
+    VERIFY(DisplaySession::restoreWindow(fixture, owner, oldOuter, oldClient));
+    VERIFY(GetClientRect(fixture, &checkClient) && EqualRect(&oldClient, &checkClient));
+    VERIFY(!IsWindowVisible(fixture) && DestroyWindow(fixture));
     desktop.dmDisplayFrequency = 144;
     desktop.dmPelsWidth = 1280;
     desktop.dmPelsHeight = 720;
@@ -325,6 +351,27 @@ inline int testLearning(const fs::path &dir)
         heavy.record(i, 24, -1, false, 100, 2200, 2, 0, false, {}, i % 3 ? -1 : 40);
     heavy.finish(true, false, dir);
     VERIFY(!heavy.bandit.modes[3].gpuLimited && heavy.nextMode() == 5);
+    for (unsigned n : {8u, 12u})
+    {
+        Training brief;
+        brief.enabled = brief.counterReady = true;
+        brief.policy = 2;
+        brief.base = brief.selected = 3;
+        brief.context = L"short-" + to_wstring(n);
+        brief.file = modelFile(dir, L"short");
+        brief.bandit.modes[3].observe(.8);
+        VERIFY(brief.saveArm());
+        for (unsigned i = 1; i <= n; ++i)
+            brief.record(i, 14, -1, false, 100, 1350, 3, 0, false, {}, 99, {}, false, true);
+        brief.finish(true, false, dir);
+        VERIFY(!brief.scoreSaved && brief.shortWarningSaved == (n == 12));
+        Training reload;
+        reload.file = brief.file;
+        reload.context = brief.context;
+        reload.load();
+        const auto &arm = reload.bandit.modes[3];
+        VERIFY(arm.runs == 1 && arm.mean == .8 && arm.gpuLimited == (n == 12));
+    }
     Training sections;
     sections.enabled = sections.counterReady = true;
     sections.policy = 2;

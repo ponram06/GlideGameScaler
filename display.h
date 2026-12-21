@@ -43,6 +43,58 @@ struct DisplaySession
     DEVMODEW original{};
     int targetW = 0, targetH = 0, targetHz = 0;
 
+    // A windowed game can adopt the desktop minus its title bar on a
+    // display change. Only repair this specific shape, never a normal 16:9
+    // window or a borderless/fullscreen surface.
+    static bool desktopSized(SIZE client, SIZE desktop)
+    {
+        return desktop.cx >= 1600 && desktop.cy >= 1000 &&
+               client.cx == desktop.cx && desktop.cy - client.cy >= 16 &&
+               desktop.cy - client.cy <= 80 && client.cy * 16 > client.cx * 9 + 16 * 32;
+    }
+
+    static bool ownsWindow(HWND game, DWORD owner)
+    {
+        DWORD pid = 0;
+        return owner && GetWindowThreadProcessId(game, &pid) && pid == owner;
+    }
+
+    // Size the client, including the current non-client margins exactly once.
+    // A monitor change can change those margins even when the game didn't resize.
+    static bool place(HWND game, DWORD owner, POINT pos, SIZE wanted)
+    {
+        RECT outer{}, client{};
+        if (!ownsWindow(game, owner) || IsIconic(game) || IsZoomed(game) ||
+            !GetWindowRect(game, &outer) || !GetClientRect(game, &client) ||
+            client.right <= 0 || client.bottom <= 0 || wanted.cx <= 0 || wanted.cy <= 0)
+            return false;
+        auto width = outer.right - outer.left + wanted.cx - client.right;
+        auto height = outer.bottom - outer.top + wanted.cy - client.bottom;
+        UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        if (client.right == wanted.cx && client.bottom == wanted.cy) flags |= SWP_NOSIZE;
+        return width > 0 && height > 0 &&
+               SetWindowPos(game, nullptr, pos.x, pos.y, width, height, flags);
+    }
+
+    enum class Recovery { Skipped, Corrected, Failed };
+    static Recovery recoverDesktopSize(HWND game, DWORD owner, RECT desktop)
+    {
+        RECT c{};
+        SIZE screen{desktop.right - desktop.left, desktop.bottom - desktop.top};
+        if (!GetClientRect(game, &c) || !desktopSized({c.right, c.bottom}, screen) ||
+            (GetWindowLongW(game, GWL_STYLE) & WS_CAPTION) != WS_CAPTION || IsZoomed(game) || IsIconic(game))
+            return Recovery::Skipped;
+        POINT pos{desktop.left + (screen.cx - 1280) / 2, desktop.top + (screen.cy - 720) / 2};
+        if (!place(game, owner, pos, {1280, 720})) return Recovery::Failed;
+        for (int i = 0; i < 12; ++i)
+        {
+            if (!ownsWindow(game, owner) || !GetClientRect(game, &c)) return Recovery::Failed;
+            if (c.right == 1280 && c.bottom == 720) return Recovery::Corrected;
+            Sleep(25);
+        }
+        return Recovery::Failed;
+    }
+
     static wstring monitorDevice(HWND hwnd)
     {
         HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -185,16 +237,15 @@ struct DisplaySession
             if (IsIconic(game) || IsZoomed(game) || !GetWindowRect(game, &r) || !GetClientRect(game, &c))
                 return false;
             const int dx = client.right - c.right, dy = client.bottom - c.bottom;
-            if (!dx && !dy && r.left == before.left && r.top == before.top)
+            if (!dx && !dy && abs(r.left - before.left) <= 2 && abs(r.top - before.top) <= 2)
             {
-                if (++stable >= 6)
+                if (++stable >= 6 && step >= 11)
                     return true;
                 continue;
             }
             stable = 0;
             if (step % 4 == 0)
-                SetWindowPos(game, nullptr, before.left, before.top, r.right - r.left + dx, r.bottom - r.top + dy,
-                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                place(game, owner, {before.left, before.top}, {client.right, client.bottom});
         }
         return false;
     }

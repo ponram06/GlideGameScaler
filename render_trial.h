@@ -79,6 +79,24 @@ inline int percent(const string &text)
     }
     return 0;
 }
+inline bool known720Window(const string &current, const string &previous)
+{
+    const auto windowed = [](const string &s) {
+        return field(s, "DisplayMode=", "0") != string::npos &&
+               field(s, "AspectRatioMode=", "2") != string::npos;
+    };
+    const auto standard = [](const string &s) {
+        return field(s, "ResolutionWidth=", "1280") != string::npos &&
+               field(s, "ResolutionHeight=", "720") != string::npos;
+    };
+    if (!windowed(current)) return false;
+    if (standard(current)) return true;
+    // The saved window grew to desktop width minus the title bar height.
+    // Require a matching prior 720p configuration before undoing it.
+    return windowed(previous) && standard(previous) &&
+           field(current, "ResolutionWidth=", "1920") != string::npos &&
+           field(current, "ResolutionHeight=", "1171") != string::npos;
+}
 inline string convert(string text, bool restoring)
 {
     if (percent(text) != (restoring ? 70 : 80)) return {};

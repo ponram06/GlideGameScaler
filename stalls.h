@@ -30,6 +30,9 @@ struct StallLog
     Training training;
     DWORD pid = 0;
     atomic<int> displayRate{};
+    atomic<int> displayStartW{}, displayStartH{}, displayLastW{}, displayLastH{};
+    atomic<unsigned> displayCorrections{};
+    atomic<bool> displayMismatch{}, displayRestored{};
     atomic<int> readRate{-1}, workingSet{-1};
     // Aggregate whole-session samples even in capture-free Display mode.
     atomic<int> minAvailable{-1}, peakReads{-1}, onBattery{-1}, samples{}, saturated{}, powerChanges{};
@@ -293,6 +296,11 @@ struct StallLog
                    << "\nDefaultShaderVolumeFreeMiBAtStart=" << shaderFreeMiB
                    << "\nDynamicRequested=" << int(training.limitPid != 0)
                    << "\nDisplayModeHz=" << displayRate.load()
+                   << "\nDisplayStartClient=" << displayStartW.load() << 'x' << displayStartH.load()
+                   << "\nDisplayLastClient=" << displayLastW.load() << 'x' << displayLastH.load()
+                   << "\nDisplayCorrections=" << displayCorrections.load()
+                   << "\nDisplaySizeMismatch=" << int(displayMismatch.load())
+                   << "\nDisplayRestoreVerified=" << int(displayRestored.load())
                    << "\nGlideWorkingSetMiB=" << glideResident.load()
                    << "\nGlideGpuLocalMiB=" << glideLocal.load() << "\nGlideGpuNonLocalMiB=" << glideShared.load()
                    << "\nEcoWorkingSetMiB=" << captureResident.load()
@@ -332,7 +340,9 @@ struct StallLog
                            << "\nGameGpuHeavyScenes=" << training.directLoad.scenes
                            << "\nGameGpuLimited=" << training.directLoad.constrained();
                 if (captureMs) writePhase("AfterSwitch", training.after);
-                status << "\nRatesSaved=" << int(training.ratesSaved);
+                status << "\nRatesSaved=" << int(training.ratesSaved)
+                       << "\nScoreSaved=" << int(training.scoreSaved)
+                       << "\nShortGpuWarningSaved=" << int(training.shortWarningSaved);
             }
             if (FAILED(failure))
                 status << "\nHRESULT=0x" << hex << DWORD(failure) << dec;

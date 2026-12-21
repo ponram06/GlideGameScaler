@@ -53,6 +53,7 @@ struct Training
     DynamicRate pacing;
     bool engaged = false;
     unsigned limitedSamples = 0;
+    bool shortWarningSaved = false, scoreSaved = false;
     void engageLimiter(bool tight = false)
     {
         if (!limitPid || !enabled || !limiterReady()) return;
@@ -361,6 +362,18 @@ struct Training
         auto &s = part.score;
         if (!s.usable() || part.invalid > s.count / 5)
         {
+            // A short run can contain a complete ten-reading GPU window.
+            // It may set the warning, but never change the score or clear it.
+            if (mode == int(ScaleMode::Display) && policy == 2 && directLoad.scenes &&
+                part.processCount >= 10 && s.count < 20 && part.invalid == 0 &&
+                !arm.blocked && !arm.noSignal && !arm.gpuLimited)
+            {
+                arm.gpuLimited = true;
+                shortWarningSaved = saveArm(mode);
+                if (!shortWarningSaved) arm.gpuLimited = false;
+                summary = shortWarningSaved ? L"GPU slowdown recorded. Score unchanged for this short run."
+                                            : L"Could not save local learning data.";
+            }
             // An unsupported monitor path must not trap Auto in an endless
             // first trial. Preserve any previous scores and manual exclusions.
             if (policy == 2 && part.silent >= 20 && part.processCount < 5)
@@ -398,6 +411,7 @@ struct Training
             // invalidate the measurements from the completed capture phase.
             bool saved = updateArm(selected, primary, good || handoff, handoff);
             bool savedAfter = handoff && updateArm(int(ScaleMode::Windows), after, good, false);
+            scoreSaved = saved || savedAfter;
             if ((saved || savedAfter) && summary.empty())
             {
                 auto &part = savedAfter ? after : primary;

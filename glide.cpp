@@ -787,17 +787,20 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
             BackgroundPages background;
             if (!test && !stalls.benchmark) background.enter();
             stalls.lowerMemoryPriority = background.changed;
-            // This worker only watches focus after setup. Leave the game's
-            // render and input threads alone, even on a shared CPU/GPU budget.
+            // Check client geometry without capturing or submitting game frames.
             RECT c = clientRectScreen(game);
             int cw = max<int>(640, c.right - c.left);
             int ch = max<int>(480, c.bottom - c.top);
             widthNow = cw;
             heightNow = ch;
+            POINT placement{};
+            bool exact = false;
             if (!test)
             {
                 if (!haveOriginal || IsZoomed(game) || IsIconic(game))
                     throw hresult_error(E_FAIL, L"Use a non-maximized game window for Display mode.");
+                stalls.displayStartW = originalClient.right;
+                stalls.displayStartH = originalClient.bottom;
                 if (!displaySession.enter(game, cw, ch, stalls.training.syncedLimit))
                     throw hresult_error(E_FAIL, L"No matching display mode for this window size.");
                 restoreDisplayWindow = true;
@@ -815,16 +818,51 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 int posY = (cw == displaySession.targetW && ch == displaySession.targetH)
                                ? -borderT
                                : (displaySession.targetH - (wr.bottom - wr.top)) / 2;
-                SetWindowPos(game, nullptr, m.left + posX, m.top + posY, 0, 0,
-                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                placement = {m.left + posX, m.top + posY};
+                exact = displaySession.active && originalClient.right == displaySession.targetW &&
+                        originalClient.bottom == displaySession.targetH;
+                if (exact && (cr.right - cr.left != originalClient.right || cr.bottom - cr.top != originalClient.bottom))
+                {
+                    if (DisplaySession::place(game, stalls.pid, placement, {originalClient.right, originalClient.bottom}))
+                        ++stalls.displayCorrections;
+                }
+                else
+                    SetWindowPos(game, nullptr, placement.x, placement.y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             }
             double graceUntil = milliseconds() + 500.0;
+            double nextCheck = 0;
+            unsigned retries = 0;
             const int previousPriority = GetThreadPriority(GetCurrentThread());
             const bool lowered = !test && previousPriority == THREAD_PRIORITY_NORMAL &&
                                  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             while (!stopNow && IsWindow(game) && !IsIconic(game) &&
                    (test || milliseconds() < graceUntil || GetForegroundWindow() == game))
             {
+                const double now = milliseconds();
+                if (!test && now >= nextCheck)
+                {
+                    RECT current{};
+                    if (!DisplaySession::ownsWindow(game, stalls.pid)) break;
+                    const bool settling = now < graceUntil + 1500;
+                    nextCheck = now + (settling ? 250 : 1000);
+                    if (GetClientRect(game, &current) && current.right > 0 && current.bottom > 0)
+                    {
+                        stalls.displayLastW = current.right;
+                        stalls.displayLastH = current.bottom;
+                        const bool mismatch = current.right != originalClient.right ||
+                                              current.bottom != originalClient.bottom;
+                        // Only correct a driver resize during mode entry. Later
+                        // manual resizes are observed without fighting the user.
+                        if (mismatch && exact && settling && retries < 2 && now >= graceUntil)
+                        {
+                            ++retries;
+                            if (DisplaySession::place(game, stalls.pid, placement, {originalClient.right, originalClient.bottom}))
+                                ++stalls.displayCorrections;
+                        }
+                        if (mismatch && !settling) stalls.displayMismatch = true;
+                    }
+                }
                 MSG msg;
                 while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE))
                 {
@@ -1564,8 +1602,13 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
     const bool interrupted = stalls.critical || (FAILED(failure) && (stopNow || !IsWindow(game)));
     if (!displaySession.restore())
         errorText = L"Check your desktop resolution and refresh rate. Windows could not restore the original mode.";
-    else if (restoreDisplayWindow && !DisplaySession::restoreWindow(game, stalls.pid, original, originalClient))
-        errorText = L"Desktop restored. Check the game's window size before restarting scaling.";
+    else if (restoreDisplayWindow)
+    {
+        if (!DisplaySession::restoreWindow(game, stalls.pid, original, originalClient))
+            errorText = L"Desktop restored. Check the game's window size before restarting scaling.";
+        else if (DisplaySession::ownsWindow(game, stalls.pid))
+            stalls.displayRestored = true;
+    }
     if (out)
         DestroyWindow(out);
     RECT r{};
@@ -1575,7 +1618,7 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
     monitored.store(nullptr);
     stalls.training.finish(SUCCEEDED(failure) && !stalls.critical && errorText.empty(),
                            switchedToDwm.load(), stalls.directory,
-                           interrupted || (SUCCEEDED(failure) && !errorText.empty()));
+                           interrupted || stalls.displayMismatch || (SUCCEEDED(failure) && !errorText.empty()));
     stalls.checkpoint(FAILED(failure) ? "scaler error" : stalls.critical ? "memory guard" : "stopped", failure);
     if (apartment)
         uninit_apartment();
@@ -1820,15 +1863,35 @@ void begin(HWND g, int rescue = -1)
             log->heapCleaned = !!HeapSetInformation(nullptr, HeapOptimizeResources, &opt, sizeof(opt));
         }
         bool identified = !test && !pathName.empty() && !_wcsicmp(processPath(g).c_str(), pathName.c_str());
+        log->attachGame(g, (identified && learning && !benchmark) || soak);
         if (identified)
             log->training.syncedLimit = syncedFrameLimit(pathName);
         if (identified && renderTrial::supported(pathName))
         {
-            log->training.renderPercent = renderTrial::percent(renderTrial::read(renderTrial::settings(pathName)));
+            const auto cfg = renderTrial::settings(pathName);
+            const auto settings = renderTrial::read(cfg);
+            log->training.renderPercent = renderTrial::percent(settings);
+            if (integrated && !benchmark && rescue < 0 && learning == 2 && ecoGuard &&
+                scaleMode == ScaleMode::Display && renderTrial::known720Window(
+                    settings, renderTrial::read(cfg.wstring() + L".glide-original")))
+            {
+                MONITORINFO mi{sizeof(mi)};
+                if (GetMonitorInfoW(MonitorFromWindow(g, MONITOR_DEFAULTTONEAREST), &mi))
+                {
+                    auto result = DisplaySession::recoverDesktopSize(g, log->pid, mi.rcMonitor);
+                    if (result == DisplaySession::Recovery::Failed || GetForegroundWindow() != g)
+                    {
+                        statusLine = L"Set Uncharted to 1280x720 windowed and press F8 again.";
+                        active = false;
+                        manualPauseUntilSwitch = true;
+                        return;
+                    }
+                    if (result == DisplaySession::Recovery::Corrected) ++log->displayCorrections;
+                }
+            }
             log->gameFreeMiB = renderTrial::freeMiB(fs::path(pathName).parent_path());
             log->shaderFreeMiB = renderTrial::defaultCacheFreeMiB();
         }
-        log->attachGame(g, (identified && learning && !benchmark) || soak);
         if (identified && dynamicEnabled && learning == 2 && !benchmark && !log->training.syncedLimit &&
             limiterReady())
             log->training.limitPid = log->pid;

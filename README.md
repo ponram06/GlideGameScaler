@@ -118,6 +118,14 @@ The switch may briefly expose the source window. Windows scaling has different p
 
 ## Optional Uncharted 4 graphics preset
 
+### Window size checks
+
+On an integrated GPU, Auto with the pressure guard and Display selected checks for an oversized Uncharted 4 window at F8. It recognizes the windowed 16:9 profile and requires evidence of a 1280×720 setup. If the client has grown to the desktop width and almost its full height, Glide requests 1280×720 before choosing the learning profile. The known 1920×1171 saved configuration requires a matching 720p `screeninfo.cfg.glide-original` backup. This check skips maximized, minimized, borderless and benchmark windows. It does not edit game files or lower render scale.
+
+For exact Display mode switches, Glide checks the client size during the first two seconds and retries a resize at most twice. Later size changes are recorded and excluded from scoring. The session log includes `DisplayStartClient` (after any preflight repair), `DisplayLastClient`, `DisplayCorrections`, `DisplaySizeMismatch` and `DisplayRestoreVerified`. Client size measures the game window's drawing area. The game's internal render resolution can differ.
+
+Auto may remember a GPU warning after 10–19 valid Display readings with a complete heavy scene and no invalid readings. This can keep the next run on Display and start dynamic pacing at 30. Short runs cannot change a mode's score or clear an existing warning. Check `ShortGpuWarningSaved` and `ScoreSaved` separately from `RatesSaved`.
+
 ### One-launch render test
 
 With the game closed, select `u4.exe` in Glide. **Shift-click Launch game** and confirm the one-time 70% test. Press **F8** as usual and replay a section you know. A normal launch leaves the scale alone. The test supports the observed 80% SDR configuration with FSR 2 and DLSS off. At 1280×720 the expected internal size changes from 1024×576 to 896×504. That is 23.4% fewer internal pixels. Fine details can soften. This does not predict a specific FPS increase or latency change.
