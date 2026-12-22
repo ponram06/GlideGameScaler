@@ -46,14 +46,23 @@ struct PageMonitor
 
 struct ReclaimGuard
 {
+    static bool pressureNow(int freeMiB, PageTraffic pages)
+    {
+        return freeMiB >= 0 && freeMiB < 1536 && (pages.in >= 2048 || pages.out >= 512);
+    }
+    static bool streaming(int reads, PageTraffic pages)
+    {
+        // Mapped asset reads can compete with reporting I/O even when
+        // physical memory is plentiful. This is not proof of a pagefile hit.
+        return reads >= 64 && pages.in >= 2048;
+    }
     unsigned recent = 0, quiet = 0;
     bool active = false;
     bool update(int freeMiB, PageTraffic pages, int gameReadsMiB = -1)
     {
         // Usually wait for two intervals. A large game read coinciding with
         // low RAM and substantial page traffic can precede a stall by <1 s.
-        const bool pressure = freeMiB >= 0 && freeMiB < 1536 &&
-                              (pages.in >= 2048 || pages.out >= 512);
+        const bool pressure = pressureNow(freeMiB, pages);
         recent = ((recent << 1) | unsigned(pressure)) & 7;
         if (pressure) quiet = 0;
         else if (quiet < 6) ++quiet;

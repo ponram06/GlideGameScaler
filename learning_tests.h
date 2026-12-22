@@ -98,6 +98,26 @@ inline int testLearning(const fs::path &dir)
     VERIFY(streaming.update(1200, {3700, 0}, 178));
     for (int i = 0; i < 5; ++i) VERIFY(streaming.update(1700, {0, 0}));
     VERIFY(!streaming.update(1700, {0, 0}));
+    {
+        DisplayDrops counts;
+        VERIFY(!counts.add(1,30,97,1500,{0,0},0,false));
+        VERIFY(counts.add(2,17,100,1300,{33222,0},176,true));
+        VERIFY(!counts.add(3,31,100,1800,{0,0},0,false));
+        VERIFY(!counts.add(6,15,100,1800,{0,0},0,false));
+        VERIFY(!counts.add(7,28,100,1800,{0,0},0,false));
+        VERIFY(!counts.add(8,-1,100,1800,{0,0},0,false));
+        VERIFY(!counts.add(9,13,100,1800,{0,0},0,true));
+        VERIFY(!counts.add(10,30,100,1800,{0,0},0,false));
+        VERIFY(counts.add(11,19,-1,1800,{2500,0},70,false));
+        VERIFY(counts.drops==2 && counts.saturated==1 && counts.pressured==1 && counts.streaming==2);
+        VERIFY(counts.heavyCount==2 && counts.heavyTotal==30);
+        Training::SampleLog saved;
+        for (unsigned i=0;i<5000;++i) saved.push_back({i});
+        const auto first = &saved[0];
+        for (unsigned i=5000;i<10000;++i) saved.push_back({i});
+        VERIFY(saved.size()==10000 && saved.back().second==9999 && &saved[0]==first);
+        for (unsigned i=0;i<10000;++i) VERIFY(saved[i].second==i);
+    }
     int gameUse = -1, totalUse = -1;
     GameGpuMeter::Snapshot baseTick{100, 200, 500};
     VERIFY(GameGpuMeter::delta(baseTick, {10000100, 7500200, 9800500}, gameUse, totalUse));
@@ -117,6 +137,17 @@ inline int testLearning(const fs::path &dir)
     VERIFY(!DynamicRate::canRaise(30, 72, 89));
     VERIFY(DynamicRate::canRaise(30, 72, 80));
     DynamicRate guarded;
+    {
+        DynamicRate scene;
+        scene.start(true);
+        scene.protectGpu = true;
+        for (int i=0;i<3;++i) VERIFY(scene.update(30,75,0,false,75,false,true)==30);
+        VERIFY(scene.update(29.56,82,0,false,82,false,true)==30);
+        VERIFY(scene.update(31,84,0,false,84,false,true)==30);
+        VERIFY(scene.deferredTrials==1);
+        VERIFY(scene.update(30,78,0,false,78,false,true)==35);
+        VERIFY(scene.update(30,98,0,false,98,false,true)==30 && scene.earlyReturns==1);
+    }
     {
         DynamicRate learned;
         learned.start(true);
@@ -204,6 +235,26 @@ inline int testLearning(const fs::path &dir)
     VERIFY(mock.target == 35 && paced.rows.back().applied == 30);
     paced.finish(true,false,{});
     VERIFY(!mock.pid && !mock.target);
+    {
+        Training stream;
+        stream.enabled = true;
+        stream.selected = int(ScaleMode::Display);
+        stream.power = 0;
+        stream.limitPid = 501;
+        stream.priorSaturated = true;
+        stream.workloadSection = L"fixture";
+        stream.pageCut = 12288;
+        stream.engageLimiter(true);
+        mock.applied = 30;
+        for (unsigned i=1;i<=15;++i)
+        {
+            const bool reading = i==5, warning = i==10;
+            stream.record(i,30,-1,false,75,warning?1300:1900,reading?100:0,0,false,{},75,
+                          {reading?3000:warning?12500:0,0},false,true);
+            VERIFY(mock.target == (i==15 ? 35 : 30));
+        }
+        stream.finish(true,false,{});
+    }
     limiter = nullptr;
     DynamicRate transition;
     for (int i = 0; i < 5; ++i) VERIFY(transition.update(2, 99, 0, false, 100, true) == 35);
@@ -245,6 +296,10 @@ inline int testLearning(const fs::path &dir)
         monitor.mode = ScaleMode::Display;
         VERIFY(monitor.needFootprint(1000) && !monitor.needFootprint(15999));
         VERIFY(monitor.needFootprint(16000));
+        monitor.training.busyScene = true;
+        VERIFY(!monitor.needFootprint(31000) && monitor.needFootprint(76000));
+        monitor.training.busyScene = false;
+        monitor.lastFootprint = 16000;
         monitor.benchmark = true;
         VERIFY(monitor.needFootprint(17000));
         monitor.benchmark = false;

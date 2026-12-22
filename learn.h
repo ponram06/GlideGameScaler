@@ -34,7 +34,28 @@ struct Training
         double processTotal = 0, captureTotal = 0;
         unsigned processCount = 0, captureCount = 0;
     } primary, after;
-    vector<Row> rows;
+    // Appending a sample must not read and relocate a whole session's
+    // older, potentially paged-out rows. Revisit them only at final save.
+    struct SampleLog
+    {
+        static constexpr size_t block = 256;
+        vector<vector<Row>> chunks;
+        size_t size() const { return chunks.empty() ? 0 : (chunks.size()-1)*block + chunks.back().size(); }
+        const Row &operator[](size_t i) const { return chunks[i/block][i%block]; }
+        const Row &back() const { return chunks.back().back(); }
+        void push_back(const Row &row)
+        {
+            if (chunks.empty() || chunks.back().size() == block)
+            {
+                vector<Row> next;
+                next.reserve(block);
+                chunks.push_back(std::move(next));
+            }
+            chunks.back().push_back(row);
+        }
+    } rows;
+    DisplayDrops drops;
+    atomic<bool> busyScene{};
     bool switched = false, ratesSaved = false;
     ULONGLONG transition = 0;
     mutex gate;
@@ -213,7 +234,7 @@ struct Training
         enabled = setting && !path.empty();
         if (enabled)
         {
-            rows.reserve(256);
+            rows.chunks.reserve(16);
             if (setting == 2 && guard && base == int(ScaleMode::Display) && power >= 0)
             {
                 workloadSection = Workload::section(power,r.right,r.bottom);
@@ -337,6 +358,10 @@ struct Training
             directLoad.add(gameGpu, r.process, target, second, directGpu);
         else
             directLoad.resetWindow();
+        const bool display = selected == int(ScaleMode::Display) && !handoff && !settling;
+        const bool drop = drops.add(second, display ? r.process : -1, directGpu ? gameGpu : -1,
+                                    free, traffic, reads, directLoad.inScene);
+        busyScene = drop || directLoad.inScene;
         int requested = 0, applied = 0, error = 0;
         if (engaged)
         {
@@ -356,9 +381,11 @@ struct Training
                     pacing.protectGpu = directGpu && !handoff && selected == int(ScaleMode::Display) &&
                         !workloadSection.empty() &&
                         (priorSaturated || bandit.modes[selected].gpuLimited || directLoad.constrained());
+                    const bool burst = display && !workloadSection.empty() &&
+                        (Workload::warn(pageCut.load(),free,traffic) || ReclaimGuard::streaming(reads,traffic));
                     limiter->target = pacing.update(r.process > 0 ? r.process : r.effective,
                                                    gameGpu >= 0 ? gameGpu : load, pace.queued,
-                                                   reclaiming || directLoad.inScene, load,
+                                                   reclaiming || directLoad.inScene || burst, load,
                                                    settling != 0, directGpu && r.process > 0 && gameGpu >= 0,
                                                    directLoad.inScene);
                 }
@@ -481,8 +508,9 @@ struct Training
                    "RequestedLimit,RTSSProfileLimit,LimiterError,PagesInPerSec,PagesOutPerSec,ReclaimGuard,"
                    "Game3DBusyMsPerSubmission,PowerTransition,HeavyGpuScene\n"
                 << fixed << setprecision(2);
-            for (auto &s : rows)
+            for (size_t i = 0; i < rows.size(); ++i)
             {
+                const auto &s = rows[i];
                 log << s.second << ',';
                 if (s.rate.process >= 0) log << s.rate.process;
                 log << ',' << s.load << ',' << s.free << ',' << s.reads << ',' << s.battery << ',' << s.mode << ',';

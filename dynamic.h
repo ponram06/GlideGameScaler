@@ -50,7 +50,9 @@ struct RenderBudget
         if (length != 5) return false;
         double sum = 0;
         for (double cost : costs) sum += cost;
-        return sum <= 5 * trialMs;
+        // Cheap earlier frames can hide a scene that is getting heavier.
+        return sum <= 5 * trialMs && costs[(cursor+4)%5] <= trialMs &&
+               costs[(cursor+3)%5] <= trialMs;
     }
 };
 
@@ -119,7 +121,10 @@ struct DynamicRate
         weak = heavy ? weak + 1 : 0;
         const bool room = canRaise(fps, gpu, total);
         stable = fps >= cap - 1.5 && !delays && !reclaiming && (cap == 35 || room) ? stable + 1 : 0;
-        const bool reserve = protectGpu && aligned && cap == 35 && budget.full >= 2;
+        // At the bottom of a trial there is little benefit to waiting a
+        // second time for saturation. Require a direct, paired reading.
+        const bool reserve = protectGpu && aligned && cap == 35 &&
+                             (budget.full >= 2 || (gpu >= 95 && gpu <= 100 && fps <= 31.5));
         if (!cap) cap = fps < 32 || reclaiming || !room || protectGpu ? 30 : 35;
         else if (cap == 35 && (reserve || overBudget || (age >= 3 && weak >= 2)))
         {

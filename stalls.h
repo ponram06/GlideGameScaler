@@ -60,7 +60,7 @@ struct StallLog
         // Display creates no capture surfaces. Only its periodic report
         // consumes these self-memory counters, never the pacing controller.
         if (mode == ScaleMode::Display && !benchmark && lastFootprint &&
-            now - lastFootprint < 15000) return false;
+            now - lastFootprint < (training.busyScene || reclaiming ? 60000u : 15000u)) return false;
         lastFootprint = now;
         return true;
     }
@@ -119,12 +119,28 @@ struct StallLog
         const auto now = GetTickCount64();
         if (gameGpu >= 0) busyPolls = gameGpu >= 95 ? min(3u, busyPolls + 1) : 0;
         const int physical = availableMB.load(), commit = commitHeadroom.load();
-        const bool early = mode == ScaleMode::Display && !benchmark &&
-                           Workload::warn(training.pageCut, physical, traffic);
-        if (early)
+        int freshReads = -1;
+        if (process)
         {
-            ++pageWarnings;
-            quietUntil = now + 2200;
+            IO_COUNTERS io{};
+            if (GetProcessIoCounters(process.get(), &io))
+            {
+                if (prevTick && now > prevTick && now - prevTick <= 2500 && io.ReadTransferCount >= prevBytes)
+                    freshReads = int((io.ReadTransferCount - prevBytes) * 1000.0 / ((now - prevTick) * 1048576.0));
+                prevTick = now;
+                prevBytes = io.ReadTransferCount;
+            }
+        }
+        readRate = freshReads;
+        const bool limited = reclaim.update(physical, traffic, freshReads);
+        reclaiming = limited;
+        if (limited) ++reclaimIntervals;
+        if (mode == ScaleMode::Display && !benchmark)
+        {
+            const bool early = Workload::warn(training.pageCut, physical, traffic);
+            if (early) ++pageWarnings;
+            if (early || ReclaimGuard::pressureNow(physical,traffic) || ReclaimGuard::streaming(freshReads,traffic))
+                quietUntil = now + 2200;
         }
         const bool footprint = now >= quietUntil.load() && needFootprint(now);
         if (footprint)
@@ -148,25 +164,12 @@ struct StallLog
             captureLocal = glideLocal.load();
             captureShared = glideShared.load();
         }
-        int freshReads = -1;
-        if (process)
+        if (process && footprint)
         {
-            IO_COUNTERS io{};
-            if (GetProcessIoCounters(process.get(), &io))
-            {
-                if (prevTick && now > prevTick && now - prevTick <= 2500 && io.ReadTransferCount >= prevBytes)
-                    freshReads = int((io.ReadTransferCount - prevBytes) * 1000.0 / ((now - prevTick) * 1048576.0));
-                prevTick = now;
-                prevBytes = io.ReadTransferCount;
-            }
             PROCESS_MEMORY_COUNTERS mem{};
-            if (footprint && K32GetProcessMemoryInfo(process.get(), &mem, sizeof(mem)))
+            if (K32GetProcessMemoryInfo(process.get(), &mem, sizeof(mem)))
                 workingSet = int(mem.WorkingSetSize >> 20);
         }
-        readRate = freshReads;
-        const bool limited = reclaim.update(physical, traffic, freshReads);
-        reclaiming = limited;
-        if (limited) ++reclaimIntervals;
         if (physical >= 0 && (minAvailable < 0 || physical < minAvailable))
             minAvailable = physical;
         peakReads = max(peakReads.load(), readRate.load());
@@ -257,7 +260,7 @@ struct StallLog
             const auto tick = GetTickCount64();
             // Display has no capture events to drain. Defer optional periodic
             // disk writes during reclamation, but always save the final report.
-            const bool defer = mode == ScaleMode::Display && reclaiming.load();
+            const bool defer = mode == ScaleMode::Display && !benchmark && (reclaiming || training.busyScene);
             if (finished || (!reason && lastWrite && tick - lastWrite < (defer ? 45000u : 15000u)))
                 return;
             if (!reason && lastWrite && tick < quietUntil.load() && tick - lastWrite < 60000u)
@@ -384,11 +387,20 @@ struct StallLog
                                << p.budget.heavyTotalMs / p.budget.heavy;
                 }
                 if (mode == ScaleMode::Display)
+                {
+                    const auto &d = training.drops;
+                    status << "\nSharpDrops=" << d.drops
+                           << "\nDropsWithGpu95=" << d.saturated
+                           << "\nDropsWithPagePressure=" << d.pressured
+                           << "\nDropsWithStreaming=" << d.streaming;
+                    if (d.heavyCount) status << fixed << setprecision(2) << "\nHeavyProcessFPS="
+                                             << d.heavyTotal / d.heavyCount;
                     status << "\nGameGpuPolls=" << training.directLoad.polls
                            << "\nGameGpuSaturated=" << training.directLoad.saturated
                            << "\nGameGpuSlow=" << training.directLoad.slow
                            << "\nGameGpuHeavyScenes=" << training.directLoad.scenes
                            << "\nGameGpuLimited=" << training.directLoad.constrained();
+                }
                 if (captureMs) writePhase("AfterSwitch", training.after);
                 status << "\nRatesSaved=" << int(training.ratesSaved)
                        << "\nScoreSaved=" << int(training.scoreSaved)

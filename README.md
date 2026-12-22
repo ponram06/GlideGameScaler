@@ -26,7 +26,7 @@ On startup, an F8 request in Auto can wait up to 12 seconds for the optional lim
 
 On an AC/battery switch, Glide pauses cap adjustments for five samples. Five missing frame readings still release the limit. After release, Glide waits for a valid rate of at least 28.5 FPS before asking RTSS to set a cap again. This avoids a profile write while the game is recovering at low FPS. A mixed-power run is excluded from learning. The CSV flags these intervals with `PowerTransition` and the final summary counts positive process readings below half the target in them as `PowerTransitionDips`. Check the power connection if these coincide with freezes. This timing alone cannot establish the cause.
 
-During ordinary Display sessions, Glide checks its GPU memory and process working sets every 15 seconds. Frame rates, system memory pressure, page traffic and the direct GPU meter keep their usual sampling intervals. Benchmark and capture modes retain the original memory sampling frequency.
+During ordinary Display sessions, Glide checks its GPU memory and process working sets every 15 seconds, extending to 60 seconds during sustained GPU load or reclamation. Frame rates, system memory pressure, page traffic and the direct GPU meter keep their usual sampling intervals. Benchmark and capture modes retain the original memory sampling frequency.
 
 During a 35 FPS trial, a fresh paired reading of at least 95% game GPU use and over 33.3 ms of 3D work per submission returns the ceiling to 30 immediately. Repeated samples at 30 ms or more also count as heavy. This rule uses direct game readings only. The limiter cannot make a GPU-bound frame render faster.
 
@@ -34,8 +34,8 @@ During a 35 FPS trial, a fresh paired reading of at least 95% game GPU use and o
 
 In Display mode with Auto, Eco Guard, working direct counters and the dynamic limiter, Glide applies a stricter test to games with measured GPU saturation. It uses the existing one-second measurements. It does not change render scale, resolution, effects or V-Sync.
 
-- Before requesting 35, the last five paired readings must average at most 27.14 ms of 3D work per submission. This reserves 5% of the 35 FPS budget. A sudden fall of more than 25% in measured work restarts that window so one unusually idle reading cannot trigger a trial.
-- During the trial, two consecutive readings with at least 97% game GPU use and at least 27.14 ms of work per submission return the ceiling to 30. The usual checks allow another trial when load eases.
+- Before requesting 35, both the five-reading mean and each of the two newest readings must be at most 27.14 ms of 3D work per submission. This reserves 5% of the 35 FPS budget. A sudden fall of more than 25% in measured work restarts that window so one unusually idle reading cannot trigger a trial.
+- During the trial, two consecutive readings with at least 97% game GPU use and at least 27.14 ms of work per submission return the ceiling to 30. A single paired reading of at most 31.5 FPS at 95% game GPU use or higher also ends the trial. The usual checks allow another trial when load eases.
 - Reducing a fully delivered 35 FPS to 30 can avoid up to five game submissions per second. Below 30 FPS, neither ceiling reduces the work in each frame. For comparison, 30 FPS requires about 33.33 ms per frame and 35 requires 28.57 ms.
 
 In the final session report, compare `GpuOver30Budget` with `PairedBudgetSamples` and `HeavyOver30Budget` with `HeavyBudgetSamples`. `HeavyBusyMsPerSubmission` is an estimate from paired intervals in sustained slowdowns. `GpuTrialDeferralSamples` and `GpuEarlyReturnsTo30` count controller decisions. They do not measure frames saved, display latency or an FPS gain.
@@ -44,7 +44,13 @@ In the final session report, compare `GpuOver30Budget` with `PairedBudgetSamples
 
 On integrated graphics Glide draws its launcher panel using CPU software rendering. The panel is released during scaling. Game rendering stays with the game. After three calibrated direct GPU samples in Display mode, available RAM below 1536 MiB lets Glide close its unused system-wide GPU query and release the scratch buffer. `CounterBufferBytesReleased` reports only the buffer capacity, not an increase in system free memory. The fallback query reopens on demand.
 
-Display mode lowers Glide's own memory priority during normal play and restores it on exit. This lets Windows favor other processes when reclaiming memory. Glide never empties the game's working set or changes the page file. Display mode also defers routine diagnostic writes for up to 45 seconds during pressure and saves the final session on stop.
+Display mode lowers Glide's own memory priority during normal play and restores it on exit. This lets Windows favor other processes when reclaiming memory. Glide never empties the game's working set or changes the page file. Session samples grow in blocks of 256 so recording a new interval does not copy old rows back into memory. During reclamation or GPU-heavy scenes, routine Display reports use a 45-second interval. Glide saves the final session on stop.
+
+After a Display session, open **Advanced → Learning → Last session details** for game submission FPS, GPU-heavy scene FPS when available, and sharp drops. A sharp drop is a fall of more than 30% to below 24 FPS from at least 15 FPS across consecutive valid samples at most two seconds apart. Missing readings and power transitions break the comparison. The report records `HeavyProcessFPS`, `SharpDrops`, and three potentially overlapping counts on the falling interval.
+
+- `DropsWithGpu95` requires direct game 3D utilization of at least 95%.
+- `DropsWithPagePressure` requires less than 1536 MiB available and at least 2048 pages in or 512 pages out per second.
+- `DropsWithStreaming` requires game reads of at least 64 MiB/s and at least 2048 system pages in per second. Cached reads and mapped files can contribute. These counts alone cannot prove a cause.
 
 `PagesInPerSec` and `PagesOutPerSec` in `last-rates.csv` measure system traffic, including memory-mapped files. Blank readings indicate unavailable counters. The `ReclaimGuard` flag requires less than 1,536 MiB available and at least 2,048 pages in or 512 pages out per second in two of the last three samples. If the game also reads at least 64 MiB/s, one such sample activates the guard. Six quiet samples clear it. Glide holds off on 35 FPS trials and defers optional Display log writes under pressure. These readings cannot identify which application caused a page fault.
 
@@ -109,7 +115,7 @@ Exit code 0 means at least one power profile was saved. Code 1 means no compatib
 
 When available RAM is below 1536 MiB, the learner compares page input plus output against the next process FPS reading. It looks for a fall of more than 30% to below 24 FPS from at least 15 FPS. It ignores missing readings and gaps longer than two seconds. After at least 120 eligible pairs and five drops across two or more runs, it picks the threshold with the highest F1 score among those covering at least 20 samples, three drops and twice the overall drop rate. These Windows counters include mapped files. They cannot identify the process responsible for a stall.
 
-Warnings postpone optional memory queries and periodic disk reports for 2.2 seconds. The first and final reports always run, with a 60-second maximum interval for periodic reports. A warning alone never changes graphics settings or the limiter. Check `PriorWorkloadRuns`, `PriorGpuSaturated`, `LearnedPageThreshold` (pages per second, zero if inactive), `PageWarnings`, `DeferredCheckpointPolls` and `WorkloadSaved` in the session report. A warning does not prove that a stall was prevented.
+Warnings, immediate page pressure and streaming bursts postpone optional memory queries and periodic disk reports for 2.2 seconds. The first and final reports always run, with a 60-second maximum interval for periodic reports. In Auto Display with Eco Guard, warnings and streaming also hold off new 35 FPS trials. Check `PriorWorkloadRuns`, `PriorGpuSaturated`, `LearnedPageThreshold` (pages per second, zero if inactive), `PageWarnings`, `DeferredCheckpointPolls` and `WorkloadSaved` in the session report. A warning does not prove that a stall was prevented.
 
 ### Reading the counters
 

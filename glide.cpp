@@ -153,6 +153,7 @@ void startLimiter()
 #include "stalls.h"
 shared_ptr<StallLog> lastRun;
 wstring lastContext;
+wstring lastDisplayStats;
 fs::path lastModel;
 int lastChoice = -1;
 #include "profiles.h"
@@ -2099,7 +2100,7 @@ void tuningMenu(HWND w)
         data.context = lastContext;
         data.file = model;
         data.load();
-        wstring body = L"Last mode: " + wstring(modeName(lastChoice)) + L"\n\n";
+        wstring body = L"Last mode: " + wstring(modeName(lastChoice)) + L"\n\n" + lastDisplayStats;
         for (int i = 0; i < 6; ++i)
         {
             auto &a = data.bandit.modes[i];
@@ -2658,6 +2659,25 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             lastModel = lastRun->training.file;
             lastContext = lastRun->training.context;
             lastChoice = switchedToDwm ? int(ScaleMode::Windows) : lastRun->training.selected;
+            lastDisplayStats.clear();
+            const auto &t = lastRun->training;
+            if (lastChoice == int(ScaleMode::Display) && t.primary.processCount)
+            {
+                const auto &d = t.drops;
+                wostringstream stats;
+                stats << fixed << setprecision(1) << L"Game FPS     " << t.primary.processTotal / t.primary.processCount;
+                if (d.heavyCount) stats << L"     GPU-heavy scenes     " << d.heavyTotal / d.heavyCount;
+                stats << L"\nSharp FPS drops     " << d.drops;
+                if (d.drops)
+                {
+                    if (t.directLoad.polls && lastRun->directGpuSamples)
+                        stats << L"\nWith game GPU at 95% or higher     " << d.saturated;
+                    stats << L"\nWith low RAM and page traffic     " << d.pressured
+                          << L"\nWith heavy game reads and page traffic     " << d.streaming
+                          << L"\nCounts can overlap. Timing alone cannot establish a cause.";
+                }
+                lastDisplayStats = stats.str() + L"\n\n";
+            }
         }
         if (!errorText.empty())
         {

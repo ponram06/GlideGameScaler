@@ -10,12 +10,16 @@ struct Workload
     Counts all{}, high[std::size(cuts)]{};
     unsigned runs{}, gpuRuns{};
     struct Point { unsigned second; double fps; int free, in, out; };
+    static bool sharp(double before, double after)
+    {
+        return before >= 15 && before <= 300 && after > 0 && after < before * .70 && after < 24;
+    }
     void pair(Point a, Point b)
     {
         if (b.second <= a.second || b.second-a.second > 2 || a.fps < 15 || a.fps > 300 ||
             !(b.fps > 0 && b.fps <= 300) || a.free <= 0 || a.free >= 1536 || a.in < 0 || a.out < 0)
             return;
-        bool drop = b.fps < a.fps*.70 && b.fps < 24;
+        bool drop = sharp(a.fps, b.fps);
         ++all.samples;
         all.drops += drop;
         for (size_t i=0; i<std::size(cuts); ++i)
@@ -76,6 +80,29 @@ struct Workload
         if (!(s >> ws).eof()) return false;
         *this = m;
         return true;
+    }
+};
+
+// Label coincidences on the falling interval, separately from the learner's
+// prediction for the next interval. Categories can overlap.
+struct DisplayDrops
+{
+    unsigned lastSecond{}, drops{}, saturated{}, pressured{}, streaming{}, heavyCount{};
+    double previous{}, heavyTotal{};
+    bool add(unsigned second, double fps, int gpu, int freeMiB, PageTraffic pages, int reads, bool heavy)
+    {
+        const bool drop = second > lastSecond && second - lastSecond <= 2 && Workload::sharp(previous, fps);
+        lastSecond = second;
+        previous = fps;
+        if (heavy && fps > 0 && fps <= 300) { ++heavyCount; heavyTotal += fps; }
+        if (drop)
+        {
+            ++drops;
+            saturated += gpu >= 95 && gpu <= 100;
+            pressured += ReclaimGuard::pressureNow(freeMiB, pages);
+            streaming += ReclaimGuard::streaming(reads, pages);
+        }
+        return drop;
     }
 };
 
