@@ -39,6 +39,21 @@ inline int testLearning(const fs::path &dir)
         VERIFY(!replayWorkload(file,1,1280,720));
         VERIFY(replayWorkload(file,0,1280,720) && replayWorkload(file,0,1280,720));
         VERIFY(copy.load(file,key) && copy.runs==1 && copy.gpuRuns==1 && copy.all.samples==24);
+        ofstream(archive/"last-rates.csv",ios::app) << "25,,0,1000,0,0,3,,,unavailable,0,0,0,,0,0,-1,0,0,0,,0,0\n";
+        VERIFY(replayWorkload(file,0,1280,720));
+        VERIFY(copy.load(file,key) && copy.runs==1 && copy.all.samples==24);
+        ofstream(archive/"last-rates.csv",ios::app) << "26,20,99,900,5,0,3,,20,process,0,0,0,99,30,30,0,512,0,0,49.50,0,0\n";
+        VERIFY(!replayWorkload(file,0,1280,720));
+        Training live;
+        live.enabled = true;
+        live.workloadSection = key;
+        live.selected = 3;
+        live.power = 0;
+        live.target = 30;
+        live.workload = fit;
+        for(unsigned i=1; i<=61; ++i)
+            live.record(i,22,-1,false,99,910,4,0,false,{},99,{5,0},false,true);
+        VERIFY(live.refits == 1 && live.online.aligned == 61 && live.pageCut == 12288);
         ofstream(archive/"last-session.txt",ios::app) << "DisplaySizeMismatch=1\n";
         VERIFY(!replayWorkload(file,0,1280,720));
     }
@@ -102,6 +117,9 @@ inline int testLearning(const fs::path &dir)
     VERIFY(!DynamicRate::canRaise(30, 72, 89));
     VERIFY(DynamicRate::canRaise(30, 72, 80));
     DynamicRate guarded;
+    DynamicRate holding;
+    for(int i=0;i<8;++i) VERIFY(holding.update(34.5,99,0,true,100,false,true)==35);
+    VERIFY(holding.update(24,100,0,true,100,false,true)==30);
     DynamicRate sudden;
     VERIFY(sudden.update(35, 99, 0, false, 99, false, true) == 35);
     VERIFY(sudden.update(26, 99, 0, false, 99, false, true) == 30);

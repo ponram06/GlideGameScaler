@@ -79,6 +79,43 @@ struct Workload
     }
 };
 
+// Share one streaming learner between archive replay and live telemetry.
+// An offline limiter on blank trailing samples is normal when the game exits.
+// An error during a real frame interval or a later resumption invalidates the run.
+struct WorkloadRun
+{
+    Workload::Point previous{};
+    unsigned aligned = 0, full = 0, pairs = 0;
+    bool valid = true, offlineTail = false;
+    bool add(Workload &fit, Workload::Point p, int load, int error)
+    {
+        if (!valid) return false;
+        if (error == -1 && p.fps < 0) offlineTail = true;
+        else if (error || (offlineTail && p.fps >= 0) || p.fps > 300)
+        {
+            valid = false;
+            return false;
+        }
+        if (!(p.fps > 0)) { previous = {}; return false; }
+        const unsigned before = fit.all.samples;
+        fit.pair(previous,p);
+        previous = p;
+        if (load >= 0 && load <= 100)
+        {
+            ++aligned;
+            full += load >= 95;
+        }
+        return before != fit.all.samples && ++pairs % 60 == 0;
+    }
+    bool finish(Workload &fit) const
+    {
+        if (!valid || aligned < 20) return false;
+        ++fit.runs;
+        fit.gpuRuns += full*5 >= aligned*4;
+        return true;
+    }
+};
+
 // Explicit offline replay only. Runtime F8 never scans old CSVs. Recompute
 // from scratch so replaying an unchanged archive cannot double-count a run.
 inline bool replayWorkload(const fs::path &model, int power, int w, int h)
@@ -103,22 +140,28 @@ inline bool replayWorkload(const fs::path &model, int power, int w, int h)
         if (meta["ScoreSaved"]!="1" || meta["RatesSaved"]!="1" || meta["End"]!="stopped" ||
             meta["ModeId"]!="3" || meta["PowerChanges"]!="0" || meta["OnBattery"]!=to_string(power) ||
             meta["DisplayStartClient"]!=size || meta["DisplayLastClient"]!=size ||
-            meta["DisplaySizeMismatch"]!="0" || meta["Fallback"]!="none") continue;
+            meta["DisplaySizeMismatch"]!="0" || meta["DisplayOffsetMismatch"]=="1" ||
+            meta["Fallback"]!="none") continue;
         ifstream rows(csv);
         if (!getline(rows,line) || !line.starts_with("Second,ProcessFramesPerSecond,Gpu3DPercent,AvailableMiB,") ||
             !line.ends_with(",PagesInPerSec,PagesOutPerSec,ReclaimGuard,Game3DBusyMsPerSubmission,PowerTransition,HeavyGpuScene")) continue;
         auto next = fit;
-        Workload::Point last{};
-        unsigned valid = 0, full = 0;
+        WorkloadRun run;
         bool ok = true;
         while (getline(rows,line))
         {
             istringstream input(line);
             string v[23];
             for (auto &field : v) if (!getline(input,field,',')) { ok = false; break; }
-            if (!ok || v[6]!="3" || v[5]!=to_string(power) || v[21]!="0" || v[16]!="0")
+            if (!ok || v[6]!="3" || v[5]!=to_string(power) || v[21]!="0" ||
+                (v[16]!="0" && v[16]!="-1"))
                 { ok = false; break; }
-            if (v[1].empty()) { last = {}; continue; }
+            const int error = v[16]=="-1" ? -1 : 0;
+            if (v[1].empty())
+            {
+                run.add(next,{0,-1,-1,-1,-1},-1,error);
+                continue;
+            }
             auto parse = [](const string &s, auto &dest) {
                 auto end = s.data()+s.size();
                 auto r = from_chars(s.data(),end,dest);
@@ -128,18 +171,11 @@ inline bool replayWorkload(const fs::path &model, int power, int w, int h)
             if (!parse(v[0],p.second) || !parse(v[1],p.fps) || !(p.fps>0 && p.fps<=300) ||
                 !parse(v[3],p.free) || (!v[17].empty() && !parse(v[17],p.in)) ||
                 (!v[18].empty() && !parse(v[18],p.out))) { ok=false; break; }
-            next.pair(last,p);
-            last=p;
-            int load{};
-            if (!v[20].empty() && parse(v[13],load) && load>=0 && load<=100)
-            {
-                ++valid;
-                full += load>=95;
-            }
+            int load = -1;
+            if (!v[20].empty() && !parse(v[13],load)) { ok=false; break; }
+            run.add(next,p,load,error);
         }
-        if (!ok || !rows.eof() || valid<20) continue;
-        ++next.runs;
-        next.gpuRuns += full*5 >= valid*4;
+        if (!ok || !rows.eof() || !run.finish(next)) continue;
         fit=next;
     }
     return fit.runs && fit.save(model,Workload::section(power,w,h));

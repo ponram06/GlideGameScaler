@@ -238,16 +238,35 @@ struct DisplaySession
         const wchar_t *d = deviceName.empty() ? nullptr : deviceName.c_str();
         auto previous = original;
         previous.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
-        if (ChangeDisplaySettingsExW(d, &previous, nullptr, 0, nullptr) != DISP_CHANGE_SUCCESSFUL &&
-            ChangeDisplaySettingsExW(d, nullptr, nullptr, 0, nullptr) != DISP_CHANGE_SUCCESSFUL)
-            return false;
-        active = false;
-        targetW = targetH = targetHz = 0;
-        DEVMODEW current{};
-        current.dmSize = sizeof(current);
-        return EnumDisplaySettingsW(d, ENUM_CURRENT_SETTINGS, &current) &&
-               current.dmPelsWidth == previous.dmPelsWidth && current.dmPelsHeight == previous.dmPelsHeight &&
-               current.dmDisplayFrequency == previous.dmDisplayFrequency;
+        // A secure desktop prompt can temporarily prevent mode restoration.
+        // Keep the original mode until a readback confirms it. Do not fall
+        // back to the registry default, which can be a different mode.
+        for (int attempt = 0; attempt < 5; ++attempt)
+        {
+            if (attempt) Sleep(150 * attempt);
+            DEVMODEW current{};
+            current.dmSize = sizeof(current);
+            if (EnumDisplaySettingsW(d, ENUM_CURRENT_SETTINGS, &current))
+            {
+                if (current.dmPelsWidth == previous.dmPelsWidth && current.dmPelsHeight == previous.dmPelsHeight &&
+                    current.dmDisplayFrequency == previous.dmDisplayFrequency && current.dmBitsPerPel == previous.dmBitsPerPel)
+                {
+                    active = false;
+                    targetW = targetH = targetHz = 0;
+                    return true;
+                }
+                // Never overwrite a different mode chosen outside Glide.
+                if (current.dmPelsWidth != DWORD(targetW) || current.dmPelsHeight != DWORD(targetH) ||
+                    current.dmDisplayFrequency != DWORD(targetHz))
+                {
+                    active = false;
+                    return false;
+                }
+            }
+            if (attempt < 4)
+                ChangeDisplaySettingsExW(d, &previous, nullptr, 0, nullptr);
+        }
+        return false;
     }
 
     // WM_DISPLAYCHANGE can resize the game again after the driver has

@@ -61,7 +61,10 @@ struct DynamicRate
         // At 30 ms per frame, 35 FPS needs 105% of this engine.
         const bool strained = aligned && cap == 35 && gpu >= 95 && gpu >= 3 * fps;
         const bool overBudget = strained && gpu > (100. / 30) * fps;
-        bool heavy = fps < cap - 3 || delays >= 2 || reclaiming || strained;
+        // Paging is system-wide. Hold a proven 35 FPS while the game
+        // actually delivers it, but still prohibit new probes under pressure.
+        const bool holding = aligned && cap == 35 && fps >= 33.5 && !delays;
+        bool heavy = fps < cap - 3 || delays >= 2 || (reclaiming && !holding) || strained;
         weak = heavy ? weak + 1 : 0;
         const bool room = canRaise(fps, gpu, total);
         stable = fps >= cap - 1.5 && !delays && !reclaiming && (cap == 35 || room) ? stable + 1 : 0;

@@ -52,6 +52,7 @@ struct StallLog
     GameGpuMeter meter;
     long long gameFreeMiB = -1, shaderFreeMiB = -1;
     atomic<unsigned> directGpuSamples{};
+    atomic<size_t> counterBytesReleased{};
     unsigned busyPolls = 0; // owned by telemetry thread
     ULONGLONG lastFootprint = 0;
     bool needFootprint(ULONGLONG now)
@@ -340,7 +341,9 @@ struct StallLog
                    << "\nReclaimIntervals=" << reclaimIntervals.load()
                    << "\nPriorWorkloadRuns=" << training.priorRuns
                    << "\nPriorGpuSaturated=" << training.priorSaturated
-                   << "\nLearnedPageThreshold=" << training.pageCut
+                   << "\nLearnedPageThreshold=" << training.pageCut.load()
+                   << "\nLiveThresholdUpdates=" << training.refits.load()
+                   << "\nCounterBufferBytesReleased=" << counterBytesReleased.load()
                    << "\nPageWarnings=" << pageWarnings.load()
                    << "\nDeferredCheckpointPolls=" << delayedReports.load()
                    << "\nFallback=" << (captureMs.load() ? EcoPressure::name(requested.load()) : "none")

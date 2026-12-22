@@ -20,7 +20,9 @@ On a new installation, select a game and turn on **Advanced → Dynamic 30–35 
 
 Only `bin/Dynamic.ps1` requests elevation for the small GlideLimiter helper. Approve it once per launch, wait for **30–35 ready**, then press F8 in the game. If the prompt is declined, Glide can still scale. Toggle the option off and on to retry. Benchmarks, Observe, Off and detected native Uncharted sync caps bypass this limiter.
 
-The controller starts at 30 FPS when memory is tight or the selected mode has a history of GPU saturation. Otherwise it starts at 35. After warmup it samples game submissions, falling back to capture when needed. Repeated slow samples, queue stalls or memory pressure lower the ceiling to 30. A 35 FPS trial requires steady delivery near 30. With GPU readings, game load must be at most 85% and predicted total load at 35 must stay at or below 98%. The estimate scales the game's 3D work with FPS and leaves other GPU work in place. Without GPU data, Glide waits longer. Failed probes increase the time between retries. Glide saves the retry setting locally after an eligible session. A cap cannot raise low FPS, and pacing may affect input latency.
+The controller starts at 30 FPS when memory is tight or the selected mode has a history of GPU saturation. Otherwise it starts at 35. After warmup it samples game submissions, falling back to capture when needed. Repeated slow samples, queue stalls or memory pressure can lower the ceiling to 30. System paging alone will not end an active 35 FPS trial while paired game readings stay at or above 33.5 FPS without queue delays. A new 35 FPS trial requires steady delivery near 30 and a clear memory guard. With GPU readings, game load must be at most 85% and predicted total load at 35 must stay at or below 98%. The estimate scales the game's 3D work with FPS and leaves other GPU work in place. Without GPU data, Glide waits longer. Failed probes increase the time between retries. Glide saves the retry setting locally after an eligible session. A cap cannot raise low FPS, and pacing may affect input latency.
+
+On startup, an F8 request in Auto can wait up to 12 seconds for the optional limiter before proceeding without it. Keep the game focused or return to it after the Windows prompt. The pending request expires after 30 seconds.
 
 On an AC/battery switch, Glide pauses cap adjustments for five samples. Five missing frame readings still release the limit. After release, Glide waits for a valid rate of at least 28.5 FPS before asking RTSS to set a cap again. This avoids a profile write while the game is recovering at low FPS. A mixed-power run is excluded from learning. The CSV flags these intervals with `PowerTransition` and the final summary counts positive process readings below half the target in them as `PowerTransitionDips`. Check the power connection if these coincide with freezes. This timing alone cannot establish the cause.
 
@@ -29,6 +31,8 @@ During ordinary Display sessions, Glide checks its GPU memory and process workin
 During a 35 FPS trial, a fresh paired reading of at least 95% game GPU use and over 33.3 ms of 3D work per submission returns the ceiling to 30 immediately. Repeated samples at 30 ms or more also count as heavy. This rule uses direct game readings only. The limiter cannot make a GPU-bound frame render faster.
 
 ## Memory pressure during play
+
+On integrated graphics Glide draws its launcher panel using CPU software rendering. The panel is released during scaling. Game rendering stays with the game. After three calibrated direct GPU samples in Display mode, available RAM below 1536 MiB lets Glide close its unused system-wide GPU query and release the scratch buffer. `CounterBufferBytesReleased` reports only the buffer capacity, not an increase in system free memory. The fallback query reopens on demand.
 
 Display mode lowers Glide's own memory priority during normal play and restores it on exit. This lets Windows favor other processes when reclaiming memory. Glide never empties the game's working set or changes the page file. Display mode also defers routine diagnostic writes for up to 45 seconds during pressure and saves the final session on stop.
 
@@ -78,6 +82,8 @@ Auto can switch once during an activation between Eco, Windows and Fast Sharp. A
 Memory stops and cleanup errors no longer exclude a mode. A scaler failure can still exclude one. A successful scored Observe run clears new automatic exclusions. Manual Avoid choices and older exclusions with unknown origin remain in place until reset. An unmeasurable mode keeps its older scores but yields to measurable options.
 
 ### Learning from earlier Display sessions
+
+The CPU updates the paging model in memory during a session and recalculates its threshold every 60 eligible pairs. `LiveThresholdUpdates` counts those recalculations, including cases where the threshold stays unchanged. Only an eligible completed session persists the result. Both live and offline training tolerate a disconnected helper on trailing blank readings after the last measured frame. A helper error on a measured interval or a return to gameplay after a disconnect still disqualifies the run.
 
 With Auto and Eco Guard enabled, Glide keeps paging statistics for each executable, power source and game window size. It updates the counts after a scored Display run with at least 20 paired game GPU measurements. If three quarters of at least two runs spent 80% of those measurements at 95% GPU use or above, a fresh Display profile can start conservatively at 30 when the dynamic limiter is available. The normal 35 FPS headroom test still applies. Render-scale scores stay separate.
 

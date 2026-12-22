@@ -121,6 +121,7 @@ int learning = defaultLearning;
 winrt::handle limitMap;
 LimitState *limiter = nullptr;
 bool dynamicEnabled = false;
+ULONGLONG limiterStartingUntil = 0;
 bool limiterReady()
 {
     return limiter && limiter->ready == 1 && GetTickCount()-DWORD(limiter->heartbeat) < 2500;
@@ -145,7 +146,8 @@ void startLimiter()
     auto ps = fs::path(sys) / L"WindowsPowerShell/v1.0/powershell.exe";
     auto args = L"-NoProfile -NonInteractive -WindowStyle Hidden -File \"" + (home / L"Dynamic.ps1").wstring()
                 + L"\" -OwnerId " + to_wstring(id);
-    ShellExecuteW(panel, L"open", ps.c_str(), args.c_str(), home.c_str(), SW_HIDE);
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(panel, L"open", ps.c_str(), args.c_str(), home.c_str(), SW_HIDE)) > 32)
+        limiterStartingUntil = GetTickCount64() + 12000;
 }
 #include "learn.h"
 #include "stalls.h"
@@ -236,6 +238,27 @@ constexpr UINT doneMsg = WM_APP + 1;
 constexpr UINT trayMsg = WM_APP + 2;
 PDH_HQUERY query{};
 PDH_HCOUNTER counter{};
+vector<BYTE> gpuCounterBuffer;
+bool gpuCounterReleased = false;
+
+// Owned by the sampler after startup. A calibrated direct meter needs
+// neither the system-wide wildcard query nor its per-process scratch space.
+void openGpuQuery()
+{
+    if (PdhOpenQuery(nullptr, 0, &query) == ERROR_SUCCESS)
+        PdhAddEnglishCounter(query, LR"(\GPU Engine(*)\Utilization Percentage)", 0, &counter);
+    gpuCounterReleased = false;
+}
+size_t releaseGpuQuery()
+{
+    if (!query || PdhCloseQuery(query) != ERROR_SUCCESS) return 0;
+    query = nullptr;
+    counter = nullptr;
+    gpuCounterReleased = true;
+    const auto bytes = gpuCounterBuffer.capacity();
+    vector<BYTE>().swap(gpuCounterBuffer);
+    return bytes;
+}
 
 int sample(bool updateGpu = true, DWORD gamePid = 0)
 {
@@ -260,6 +283,7 @@ int sample(bool updateGpu = true, DWORD gamePid = 0)
 
     if (!updateGpu)
         return -1;
+    if (gpuCounterReleased) openGpuQuery();
     int busiest = -1, gameBusy = -1;
     const wstring prefix = L"pid_" + to_wstring(gamePid) + L"_";
     if (counter && !PdhCollectQueryData(query))
@@ -268,7 +292,7 @@ int sample(bool updateGpu = true, DWORD gamePid = 0)
         PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &n, &count, nullptr);
         if (n)
         {
-            static vector<BYTE> buf;
+            auto &buf = gpuCounterBuffer;
             buf.resize(n);
             auto a = (PDH_FMT_COUNTERVALUE_ITEM_W *)buf.data();
             if (!PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &n, &count, a))
@@ -331,6 +355,9 @@ void telemetryLoop()
                     gpu = total;
                     lastGpuSample = GetTickCount64();
                     ++session->directGpuSamples;
+                    if (query && availableMB >= 0 && availableMB < 1536 &&
+                        session->directGpuSamples >= 3)
+                        session->counterBytesReleased = releaseGpuQuery();
                     directGpu = true;
                 }
                 else
@@ -1867,6 +1894,19 @@ void begin(HWND g, int rescue = -1)
         statusLine = L"Focus the selected game and press F8.";
         return;
     }
+    // The elevation prompt can take focus while the display is switching.
+    // Queue the original request on the existing foreground-game timer.
+    // A missing or declined helper must not block ordinary scaling.
+    if (!test && rescue < 0 && !recorder.process && dynamicEnabled && learning == 2 &&
+        !limiterReady() && GetTickCount64() < limiterStartingUntil)
+    {
+        if (!armUntil)
+        {
+            armUntil = GetTickCount64() + 30000;
+            SetTimer(panel, 5, 150, nullptr);
+        }
+        return;
+    }
     armUntil = 0;
     KillTimer(panel, 5);
     widthNow = heightNow = outWidthNow = outHeightNow = 0;
@@ -2839,8 +2879,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
         }
     }
 
-    if (PdhOpenQuery(nullptr, 0, &query) == ERROR_SUCCESS)
-        PdhAddEnglishCounter(query, LR"(\GPU Engine(*)\Utilization Percentage)", 0, &counter);
+    openGpuQuery();
     sample();
 
     WNDCLASS wc{};

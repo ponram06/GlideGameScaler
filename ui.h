@@ -176,6 +176,9 @@ struct PanelUi
             return;
         RECT rc{0, 0, test ? TEST_W : PANEL_W, test ? TEST_H : PANEL_H};
         D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties();
+        // Keep launcher graphics off a shared GPU. Display mode releases
+        // the panel entirely, so no CPU rasterization runs during scaling.
+        if (integrated && !test) props.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
         props.dpiX = 96.0f;
         props.dpiY = 96.0f;
         D2D1_HWND_RENDER_TARGET_PROPERTIES hprops =

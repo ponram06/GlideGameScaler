@@ -42,8 +42,10 @@ struct Training
     int base = 0, selected = 0, target = 30, power = -1, policy = 0;
     int syncedLimit = 0, renderPercent = 0;
     Workload workload;
+    WorkloadRun online;
     wstring workloadSection;
-    int pageCut = 0;
+    atomic<int> pageCut{};
+    atomic<unsigned> refits{};
     unsigned priorRuns = 0;
     bool priorSaturated = false, workloadSaved = false;
     int lastPower = -1;
@@ -354,6 +356,17 @@ struct Training
                                                    settling != 0, directGpu && r.process > 0 && gameGpu >= 0);
             }
         }
+        if (!workloadSection.empty() && selected == int(ScaleMode::Display) && !handoff)
+        {
+            if (settling || battery != power || !valid) online.valid = false;
+            Workload::Point p{second, r.process > 0 ? round(r.process*100.)/100. : -1.,
+                              free, traffic.in, traffic.out};
+            if (online.add(workload,p,directGpu ? gameGpu : -1,error))
+            {
+                pageCut = workload.threshold();
+                ++refits;
+            }
+        }
         rows.push_back({second, r, load, free, reads, battery, handoff ? int(ScaleMode::Windows) : selected,
                         pace, gameGpu, requested, applied, error, traffic, reclaiming, directGpu, settling != 0,
                         directLoad.inScene});
@@ -487,30 +500,8 @@ struct Training
                 ratesSaved = MoveFileExW(tmp.c_str(), (folder / L"last-rates.csv").c_str(),
                                          MOVEFILE_REPLACE_EXISTING) != FALSE;
             if (ratesSaved && scoreSaved && valid && good && !handoff && !workloadSection.empty() &&
-                selected == int(ScaleMode::Display))
-            {
-                Workload::Point previous{};
-                unsigned aligned = 0, full = 0;
-                for (auto &s : rows)
-                {
-                    if (s.powerTransition || s.limiterError || s.battery != power) return;
-                    if (!(s.rate.process > 0 && s.rate.process <= 300)) { previous = {}; continue; }
-                    Workload::Point p{s.second, round(s.rate.process*100.)/100., s.free, s.pages.in, s.pages.out};
-                    workload.pair(previous,p);
-                    previous = p;
-                    if (s.directGpu && s.gameGpu >= 0 && s.gameGpu <= 100)
-                    {
-                        ++aligned;
-                        full += s.gameGpu >= 95;
-                    }
-                }
-                if (aligned >= 20)
-                {
-                    ++workload.runs;
-                    workload.gpuRuns += full*5 >= aligned*4;
-                    workloadSaved = workload.save(file,workloadSection);
-                }
-            }
+                selected == int(ScaleMode::Display) && online.finish(workload))
+                workloadSaved = workload.save(file,workloadSection);
         }
         catch (...) {} // Optional diagnostics must never prevent restoration.
     }
