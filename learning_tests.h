@@ -117,6 +117,30 @@ inline int testLearning(const fs::path &dir)
     VERIFY(!DynamicRate::canRaise(30, 72, 89));
     VERIFY(DynamicRate::canRaise(30, 72, 80));
     DynamicRate guarded;
+    {
+        DynamicRate learned;
+        learned.start(true);
+        learned.protectGpu = true;
+        // The game is just inside the instantaneous limit, but five
+        // consecutive samples would leave under 5% 3D capacity at 35.
+        for (int i=0; i<6; ++i) VERIFY(learned.update(30,83,0,false,83,false,true)==30);
+        VERIFY(learned.deferredTrials==2);
+        // A loading transition must not make a 35 FPS probe look cheap.
+        VERIFY(learned.update(30,47,0,false,47,false,true)==30);
+        for (int i=0; i<3; ++i) VERIFY(learned.update(30,78,0,false,78,false,true)==30);
+        VERIFY(learned.update(30,78,0,false,78,false,true)==35);
+        VERIFY(learned.update(35,98,0,false,98,false,true)==35);
+        VERIFY(learned.update(35,91,0,false,91,false,true)==35);
+        VERIFY(learned.update(35,98,0,false,98,false,true)==35);
+        VERIFY(learned.update(34,99,0,false,99,false,true)==30);
+        VERIFY(learned.earlyReturns==1);
+        for (int i=0; i<20; ++i) VERIFY(learned.update(21,100,0,false,100,false,true,true)==30);
+        VERIFY(learned.budget.heavy==20 && learned.budget.heavySlow==20);
+        VERIFY(learned.budget.slow==20 && learned.budget.intervals==35);
+        VERIFY(learned.update(30,80,0,false,80,true,true)==30 && !learned.budget.length);
+        for (int i=0; i<5; ++i) learned.update(-1,0,0);
+        VERIFY(learned.cap==0 && learned.update(36,50,0,false,50,false,true)==30);
+    }
     DynamicRate holding;
     for(int i=0;i<8;++i) VERIFY(holding.update(34.5,99,0,true,100,false,true)==35);
     VERIFY(holding.update(24,100,0,true,100,false,true)==30);

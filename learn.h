@@ -350,10 +350,19 @@ struct Training
                 // Record the cap that was active during this sample before
                 // requesting the next one. Never wait in the renderer.
                 if (!error && requested == applied)
+                {
+                    // No extra GPU queries. Only protect Display sessions with
+                    // measured saturation on this machine or in this session.
+                    pacing.protectGpu = directGpu && !handoff && selected == int(ScaleMode::Display) &&
+                        !workloadSection.empty() &&
+                        (priorSaturated || bandit.modes[selected].gpuLimited || directLoad.constrained());
                     limiter->target = pacing.update(r.process > 0 ? r.process : r.effective,
                                                    gameGpu >= 0 ? gameGpu : load, pace.queued,
                                                    reclaiming || directLoad.inScene, load,
-                                                   settling != 0, directGpu && r.process > 0 && gameGpu >= 0);
+                                                   settling != 0, directGpu && r.process > 0 && gameGpu >= 0,
+                                                   directLoad.inScene);
+                }
+                else pacing.budget.reset();
             }
         }
         if (!workloadSection.empty() && selected == int(ScaleMode::Display) && !handoff)

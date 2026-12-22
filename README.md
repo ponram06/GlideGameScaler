@@ -30,6 +30,16 @@ During ordinary Display sessions, Glide checks its GPU memory and process workin
 
 During a 35 FPS trial, a fresh paired reading of at least 95% game GPU use and over 33.3 ms of 3D work per submission returns the ceiling to 30 immediately. Repeated samples at 30 ms or more also count as heavy. This rule uses direct game readings only. The limiter cannot make a GPU-bound frame render faster.
 
+### Reducing excess rendering during 35 FPS trials
+
+In Display mode with Auto, Eco Guard, working direct counters and the dynamic limiter, Glide applies a stricter test to games with measured GPU saturation. It uses the existing one-second measurements. It does not change render scale, resolution, effects or V-Sync.
+
+- Before requesting 35, the last five paired readings must average at most 27.14 ms of 3D work per submission. This reserves 5% of the 35 FPS budget. A sudden fall of more than 25% in measured work restarts that window so one unusually idle reading cannot trigger a trial.
+- During the trial, two consecutive readings with at least 97% game GPU use and at least 27.14 ms of work per submission return the ceiling to 30. The usual checks allow another trial when load eases.
+- Reducing a fully delivered 35 FPS to 30 can avoid up to five game submissions per second. Below 30 FPS, neither ceiling reduces the work in each frame. For comparison, 30 FPS requires about 33.33 ms per frame and 35 requires 28.57 ms.
+
+In the final session report, compare `GpuOver30Budget` with `PairedBudgetSamples` and `HeavyOver30Budget` with `HeavyBudgetSamples`. `HeavyBusyMsPerSubmission` is an estimate from paired intervals in sustained slowdowns. `GpuTrialDeferralSamples` and `GpuEarlyReturnsTo30` count controller decisions. They do not measure frames saved, display latency or an FPS gain.
+
 ## Memory pressure during play
 
 On integrated graphics Glide draws its launcher panel using CPU software rendering. The panel is released during scaling. Game rendering stays with the game. After three calibrated direct GPU samples in Display mode, available RAM below 1536 MiB lets Glide close its unused system-wide GPU query and release the scratch buffer. `CounterBufferBytesReleased` reports only the buffer capacity, not an increase in system free memory. The fallback query reopens on demand.

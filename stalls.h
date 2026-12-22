@@ -369,8 +369,20 @@ struct StallLog
                 status << "\nWorkloadSaved=" << training.workloadSaved;
                 status << "\nPowerTransitionDips=" << training.powerDips;
                 if (training.limitPid)
+                {
+                    const auto &p = training.pacing;
                     status << "\nRTSSProfileSamples=" << training.limitedSamples
-                           << "\nProbeBackoff=" << training.pacing.backoff;
+                           << "\nProbeBackoff=" << p.backoff
+                           << "\nPairedBudgetSamples=" << p.budget.intervals
+                           << "\nGpuOver30Budget=" << p.budget.slow
+                           << "\nHeavyBudgetSamples=" << p.budget.heavy
+                           << "\nHeavyOver30Budget=" << p.budget.heavySlow
+                           << "\nGpuTrialDeferralSamples=" << p.deferredTrials
+                           << "\nGpuEarlyReturnsTo30=" << p.earlyReturns;
+                    if (p.budget.heavy)
+                        status << fixed << setprecision(2) << "\nHeavyBusyMsPerSubmission="
+                               << p.budget.heavyTotalMs / p.budget.heavy;
+                }
                 if (mode == ScaleMode::Display)
                     status << "\nGameGpuPolls=" << training.directLoad.polls
                            << "\nGameGpuSaturated=" << training.directLoad.saturated
