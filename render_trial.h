@@ -95,10 +95,13 @@ inline bool known720Window(const string &current, const string &previous)
     };
     if (!windowed(current)) return false;
     if (standard(current)) return true;
-    // The saved window grew to desktop width minus the title bar height.
-    // Require a matching prior 720p configuration before undoing it.
-    return windowed(previous) && standard(previous) &&
-           field(current, "ResolutionWidth=", "1920") != string::npos &&
+    // Both campaigns can save the shortened client after a monitor switch.
+    // Restrict recovery to observed shapes with a known 720p backup.
+    if (!windowed(previous) || !standard(previous)) return false;
+    if (field(current, "ResolutionWidth=", "1280") != string::npos)
+        return field(current, "ResolutionHeight=", "636") != string::npos ||
+               field(current, "ResolutionHeight=", "695") != string::npos;
+    return field(current, "ResolutionWidth=", "1920") != string::npos &&
            field(current, "ResolutionHeight=", "1171") != string::npos;
 }
 inline string convert(string text, bool restoring)

@@ -87,20 +87,37 @@ struct DisplaySession
                SetWindowPos(game, nullptr, pos.x, pos.y, width, height, flags);
     }
 
+    // Refresh frame offsets after a mode change. The non-client margins
+    // can change even after the game has received its first resize.
+    static bool alignClient(HWND game, DWORD owner, POINT origin, SIZE wanted)
+    {
+        RECT outer{};
+        POINT client{};
+        if (!ownsWindow(game,owner) || !GetWindowRect(game,&outer) || !ClientToScreen(game,&client))
+            return false;
+        return place(game,owner,{outer.left+origin.x-client.x,outer.top+origin.y-client.y},wanted);
+    }
     enum class Recovery { Skipped, Corrected, Failed };
+    static bool shortened720(SIZE client)
+    {
+        return client.cx == 1280 && (client.cy == 636 || client.cy == 695);
+    }
     static Recovery recoverDesktopSize(HWND game, DWORD owner, RECT desktop)
     {
         RECT c{};
         SIZE screen{desktop.right - desktop.left, desktop.bottom - desktop.top};
-        if (!GetClientRect(game, &c) || !desktopSized({c.right, c.bottom}, screen) ||
+        if (!GetClientRect(game, &c) || screen.cx < 1280 || screen.cy < 720 ||
+            (!desktopSized({c.right, c.bottom}, screen) && !shortened720({c.right, c.bottom})) ||
             (GetWindowLongW(game, GWL_STYLE) & WS_CAPTION) != WS_CAPTION || IsZoomed(game) || IsIconic(game))
             return Recovery::Skipped;
         POINT pos{desktop.left + (screen.cx - 1280) / 2, desktop.top + (screen.cy - 720) / 2};
-        if (!place(game, owner, pos, {1280, 720})) return Recovery::Failed;
-        for (int i = 0; i < 12; ++i)
+        if (!alignClient(game,owner,pos,{1280,720})) return Recovery::Failed;
+        int stable = 0;
+        for (int i = 0; i < 32; ++i)
         {
             if (!ownsWindow(game, owner) || !GetClientRect(game, &c)) return Recovery::Failed;
-            if (c.right == 1280 && c.bottom == 720) return Recovery::Corrected;
+            stable = c.right == 1280 && c.bottom == 720 ? stable+1 : 0;
+            if (stable >= 4) return Recovery::Corrected;
             Sleep(25);
         }
         return Recovery::Failed;

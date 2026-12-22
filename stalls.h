@@ -32,7 +32,7 @@ struct StallLog
     atomic<int> displayRate{};
     atomic<int> displayStartW{}, displayStartH{}, displayLastW{}, displayLastH{};
     atomic<unsigned> displayCorrections{};
-    atomic<bool> displayMismatch{}, displayRestored{};
+    atomic<bool> displayMismatch{}, displayOffset{}, displayRestored{};
     atomic<int> readRate{-1}, workingSet{-1};
     // Aggregate whole-session samples even in capture-free Display mode.
     atomic<int> minAvailable{-1}, peakReads{-1}, onBattery{-1}, samples{}, saturated{}, powerChanges{};
@@ -328,6 +328,7 @@ struct StallLog
                    << "\nDisplayLastClient=" << displayLastW.load() << 'x' << displayLastH.load()
                    << "\nDisplayCorrections=" << displayCorrections.load()
                    << "\nDisplaySizeMismatch=" << int(displayMismatch.load())
+                   << "\nDisplayOffsetMismatch=" << int(displayOffset.load())
                    << "\nDisplayRestoreVerified=" << int(displayRestored.load())
                    << "\nGlideWorkingSetMiB=" << glideResident.load()
                    << "\nGlideGpuLocalMiB=" << glideLocal.load() << "\nGlideGpuNonLocalMiB=" << glideShared.load()

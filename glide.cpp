@@ -807,28 +807,23 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                 stalls.displayRate = displaySession.targetHz;
                 outWidthNow = displaySession.targetW;
                 outHeightNow = displaySession.targetH;
-                RECT wr{};
-                GetWindowRect(game, &wr);
-                RECT cr = clientRectScreen(game);
-                int borderL = cr.left - wr.left;
-                int borderT = cr.top - wr.top;
-                int posX = (cw == displaySession.targetW && ch == displaySession.targetH)
-                               ? -borderL
-                               : (displaySession.targetW - (wr.right - wr.left)) / 2;
-                int posY = (cw == displaySession.targetW && ch == displaySession.targetH)
-                               ? -borderT
-                               : (displaySession.targetH - (wr.bottom - wr.top)) / 2;
-                placement = {m.left + posX, m.top + posY};
-                exact = displaySession.active && originalClient.right == displaySession.targetW &&
-                        originalClient.bottom == displaySession.targetH;
-                if (exact && (cr.right - cr.left != originalClient.right || cr.bottom - cr.top != originalClient.bottom))
+                exact = originalClient.right == displaySession.targetW && originalClient.bottom == displaySession.targetH;
+                DEVMODEW dm{};
+                dm.dmSize = sizeof(dm);
+                if (EnumDisplaySettingsW(displaySession.deviceName.c_str(),ENUM_CURRENT_SETTINGS,&dm))
                 {
-                    if (DisplaySession::place(game, stalls.pid, placement, {originalClient.right, originalClient.bottom}))
-                        ++stalls.displayCorrections;
+                    m.left = dm.dmPosition.x;
+                    m.top = dm.dmPosition.y;
                 }
-                else
-                    SetWindowPos(game, nullptr, placement.x, placement.y, 0, 0,
-                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                placement = {m.left + (displaySession.targetW-originalClient.right)/2,
+                             m.top + (displaySession.targetH-originalClient.bottom)/2};
+                RECT cr = clientRectScreen(game);
+                SIZE size{cr.right-cr.left,cr.bottom-cr.top};
+                if (exact) size = {originalClient.right,originalClient.bottom};
+                if (!DisplaySession::alignClient(game,stalls.pid,placement,size))
+                    throw hresult_error(E_FAIL, L"Could not position the game. Check windowed mode.");
+                if (exact && (cr.right-cr.left != size.cx || cr.bottom-cr.top != size.cy))
+                    ++stalls.displayCorrections;
             }
             double graceUntil = milliseconds() + 500.0;
             double nextCheck = 0;
@@ -854,13 +849,22 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                                               current.bottom != originalClient.bottom;
                         // Only correct a driver resize during mode entry. Later
                         // manual resizes are observed without fighting the user.
-                        if (mismatch && exact && settling && retries < 2 && now >= graceUntil)
+                        POINT origin{};
+                        const bool shifted = exact && ClientToScreen(game,&origin) &&
+                            (abs(origin.x-placement.x)>1 || abs(origin.y-placement.y)>1);
+                        if ((mismatch || shifted) && exact && settling && retries < 2 && now >= graceUntil)
                         {
                             ++retries;
-                            if (DisplaySession::place(game, stalls.pid, placement, {originalClient.right, originalClient.bottom}))
+                            if (DisplaySession::alignClient(game, stalls.pid, placement, {originalClient.right, originalClient.bottom}))
                                 ++stalls.displayCorrections;
                         }
                         if (mismatch && !settling) stalls.displayMismatch = true;
+                        if (shifted && !settling) stalls.displayOffset = true;
+                        if ((mismatch || shifted) && !settling && retries == 2 && now < graceUntil + 2500)
+                        {
+                            errorText = L"Game rejected the fullscreen fit. Restored windowed mode.";
+                            break;
+                        }
                     }
                 }
                 MSG msg;
@@ -1618,7 +1622,8 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
     monitored.store(nullptr);
     stalls.training.finish(SUCCEEDED(failure) && !stalls.critical && errorText.empty(),
                            switchedToDwm.load(), stalls.directory,
-                           interrupted || stalls.displayMismatch || (SUCCEEDED(failure) && !errorText.empty()));
+                           interrupted || stalls.displayMismatch || stalls.displayOffset ||
+                           (SUCCEEDED(failure) && !errorText.empty()));
     stalls.checkpoint(FAILED(failure) ? "scaler error" : stalls.critical ? "memory guard" : "stopped", failure);
     if (apartment)
         uninit_apartment();
@@ -1792,6 +1797,42 @@ wstring processPath(HWND game)
     if (!p || !QueryFullProcessImageNameW(p.get(), 0, buf, &length))
         return {};
     return wstring(buf, length);
+}
+
+// One-shot window repair without activating the game or changing the monitor.
+// Use the same guarded recovery as Auto. Never edit a running game's files.
+int repairWindow(const fs::path &exe)
+{
+    if (!exe.is_absolute() || !isUnchartedCollection(exe)) return 2;
+    const auto cfg = renderTrial::settings(exe);
+    if (!renderTrial::known720Window(renderTrial::read(cfg),
+            renderTrial::read(cfg.wstring() + L".glide-original"))) return 3;
+    struct Match { const fs::path &exe; HWND window{}; unsigned count{}; } match{exe};
+    EnumWindows([](HWND w, LPARAM p) -> BOOL {
+        auto &m = *reinterpret_cast<Match *>(p);
+        if (!IsWindowVisible(w) || GetWindow(w, GW_OWNER) || IsIconic(w) || IsZoomed(w) ||
+            (GetWindowLongW(w,GWL_STYLE) & WS_CAPTION) != WS_CAPTION) return TRUE;
+        RECT c{};
+        if (GetClientRect(w,&c) && c.right >= 1280 && c.bottom >= 600 &&
+            !_wcsicmp(processPath(w).c_str(),m.exe.c_str()))
+        {
+            m.window = w;
+            ++m.count;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&match));
+    if (match.count != 1) return 4;
+    DWORD pid{};
+    MONITORINFO mi{sizeof(mi)};
+    if (!GetWindowThreadProcessId(match.window,&pid) ||
+        !GetMonitorInfoW(MonitorFromWindow(match.window,MONITOR_DEFAULTTONULL),&mi) ||
+        mi.rcMonitor.right-mi.rcMonitor.left <= 1280 || mi.rcMonitor.bottom-mi.rcMonitor.top <= 720 ||
+        _wcsicmp(processPath(match.window).c_str(),exe.c_str())) return 5;
+    auto result = DisplaySession::recoverDesktopSize(match.window,pid,mi.rcMonitor);
+    RECT c{};
+    if (result == DisplaySession::Recovery::Failed || !DisplaySession::ownsWindow(match.window,pid) ||
+        !GetClientRect(match.window,&c) || c.right != 1280 || c.bottom != 720) return 6;
+    return 0;
 }
 
 // Only scan while the panel is visible. Match the full image path so
@@ -2674,6 +2715,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     wstring argStr = (argc > 1 && argv[1]) ? argv[1] : L"";
+    if (argStr == L"--repair-window")
+    {
+        int result = 1;
+        try { if (argc == 3) result = repairWindow(argv[2]); } catch (...) {}
+        LocalFree(argv);
+        uninit_apartment();
+        return result;
+    }
     if (argStr == L"--train-history")
     {
         int result = 1;

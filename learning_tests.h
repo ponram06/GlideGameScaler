@@ -297,6 +297,14 @@ inline int testLearning(const fs::path &dir)
     VERIFY(renderTrial::known720Window(desktop1171, normal720));
     VERIFY(!renderTrial::known720Window(desktop1171, ""));
     VERIFY(!renderTrial::known720Window("DisplayMode=1\n" + desktop1171, normal720));
+    const string clipped = "DisplayMode=0\nAspectRatioMode=2\nResolutionWidth=1280\nResolutionHeight=";
+    VERIFY(renderTrial::known720Window(clipped+"636",normal720));
+    VERIFY(renderTrial::known720Window(clipped+"695",normal720));
+    VERIFY(!renderTrial::known720Window(clipped+"636",""));
+    VERIFY(!renderTrial::known720Window(clipped+"640",normal720));
+    VERIFY(!renderTrial::known720Window(clipped+"636\nResolutionHeight=720",normal720));
+    VERIFY(!DisplaySession::shortened720({1280,640}));
+    VERIFY(!DisplaySession::shortened720({1024,636}));
     VERIFY(DisplaySession::desktopSized({1920,1171},{1920,1200}));
     VERIFY(!DisplaySession::desktopSized({1920,1080},{1920,1200}));
     VERIFY(!DisplaySession::desktopSized({1920,1200},{1920,1200}));
@@ -328,6 +336,17 @@ inline int testLearning(const fs::path &dir)
     VERIFY(DisplaySession::recoverDesktopSize(fixture, owner, {0,0,1920,1200}) == DisplaySession::Recovery::Corrected);
     VERIFY(GetClientRect(fixture, &checkClient) && checkClient.right == 1280 && checkClient.bottom == 720);
     VERIFY(DisplaySession::recoverDesktopSize(fixture, owner, {0,0,1920,1200}) == DisplaySession::Recovery::Skipped);
+    for (int height : {636,695})
+    {
+        VERIFY(DisplaySession::place(fixture,owner,{200,160},{1280,height}));
+        VERIFY(DisplaySession::recoverDesktopSize(fixture,owner,{0,0,1920,1200}) == DisplaySession::Recovery::Corrected);
+        POINT point{};
+        VERIFY(ClientToScreen(fixture,&point) && point.x == 320 && point.y == 240);
+        VERIFY(GetClientRect(fixture,&checkClient) && checkClient.right == 1280 && checkClient.bottom == 720);
+        VERIFY(DisplaySession::alignClient(fixture,owner,{0,0},{1280,720}));
+        point = {};
+        VERIFY(ClientToScreen(fixture,&point) && !point.x && !point.y);
+    }
     VERIFY(DisplaySession::restoreWindow(fixture, owner, oldOuter, oldClient));
     VERIFY(GetClientRect(fixture, &checkClient) && EqualRect(&oldClient, &checkClient));
     VERIFY(!IsWindowVisible(fixture) && DestroyWindow(fixture));
