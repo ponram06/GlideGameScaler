@@ -12,19 +12,21 @@ Glide is a native Windows 11 x64 scaler for smaller, windowed SDR games. It runs
 
 For Uncharted 4 and The Lost Legacy, try 1280×720 windowed, 16:9 and Low graphics. Let shaders finish. Try V-Sync if the image tears. Turn scaling off for menus if the cursor is misaligned.
 
+For a sharper 720p picture, an 80% render scale at 16:9 renders about 1024×576 internally. F8 leaves that choice alone. To diagnose slow scenes, look at **Advanced → Learning** after playing. If the game uses nearly all the 3D engine at 20 FPS, it needs roughly 50 ms of GPU work per submission. Reaching 30 FPS requires about 33.3 ms. A limiter can help space frames when there is headroom, but it cannot close that gap.
+
 On integrated GPUs, new profiles for both campaigns start in Display mode. Existing mode choices are preserved. F8 reads the shared display settings and checks the selected game's shader volume. It leaves render scale and shader files untouched. Each executable has its own learning history. When moving from an older build, Lost Legacy runs at a recognized 70% start a separate score history because earlier runs had unknown render scale. The optional Shift-click render test remains exclusive to u4.exe.
 
 ## Optional live frame limiter
 
 On a new installation, select a game and turn on **Advanced → Dynamic 30–35 FPS** once. This preference applies to all supported games in Auto. It requires a separate installation of RivaTuner Statistics Server (RTSS, tested with 7.3.5) in its default location. RTSS uses game hooks. Disable this option for protected games or where hooks are prohibited. RTSS can remain running after Glide exits.
 
-Only `bin/Dynamic.ps1` requests elevation for the small GlideLimiter helper. Approve it once per launch, wait for **30–35 ready**, then press F8 in the game. If the prompt is declined, Glide can still scale. Toggle the option off and on to retry. Benchmarks, Observe, Off and detected native Uncharted sync caps bypass this limiter.
+Only `bin/Dynamic.ps1` requests elevation for the small GlideLimiter helper. Approve it once per launch, wait for **Auto pacing**, then press F8 in the game. This label indicates helper availability. Check the session log to see when a cap was applied. If the prompt is declined, Glide can still scale. Toggle the option off and on to retry. Benchmarks, Observe, Off and detected native Uncharted sync caps bypass this limiter.
 
 The controller starts at 30 FPS when memory is tight or the selected mode has a history of GPU saturation. Otherwise it starts at 35. After warmup it samples game submissions, falling back to capture when needed. Repeated slow samples, queue stalls or memory pressure can lower the ceiling to 30. System paging alone will not end an active 35 FPS trial while paired game readings stay at or above 33.5 FPS without queue delays. A new 35 FPS trial requires steady delivery near 30 and a clear memory guard. With GPU readings, game load must be at most 85% and predicted total load at 35 must stay at or below 98%. The estimate scales the game's 3D work with FPS and leaves other GPU work in place. Without GPU data, Glide waits longer. Failed probes increase the time between retries. Glide saves the retry setting locally after an eligible session. A cap cannot raise low FPS, and pacing may affect input latency.
 
 **Standby for GPU-limited games.** With Auto, Eco Guard, Display and a working game frame counter, a history of sustained GPU saturation overrides the normal starting cap. Glide initially leaves the existing RTSS profile alone. It requests 30 after five consecutive readings at or above 28.5 FPS, or one above 35. The usual checks then control 35 FPS trials. At 30, fifteen consecutive paired readings in a heavy scene below 25 FPS with game GPU usage of at least 95% return the limiter to standby and restore the prior RTSS limit. An existing user limit still applies. Display scaling and measurement continue throughout.
 
-`LimiterStandbySamples` counts valid process samples with the helper online and Glide's target and applied limit both zero. They count toward session eligibility separately from `RTSSProfileSamples`. `LimiterHeavyReleases` counts requests to return to standby during sustained overload. Standby avoids applying an extra pacing limit during a slowdown. It cannot shorten the game's GPU rendering time.
+Even on a first run, the same sustained overload can trigger standby once the heavy scene is detected. `LimiterStandbySamples` counts valid process samples with the helper online and Glide's target and applied limit both zero. They count toward session eligibility separately from `RTSSProfileSamples`. `LimiterHeavyReleases` counts requests to return to standby during sustained overload. Standby avoids applying an extra pacing limit during a slowdown. It cannot shorten the game's GPU rendering time.
 
 On startup, an F8 request in Auto can wait up to 12 seconds for the optional limiter before proceeding without it. Keep the game focused or return to it after the Windows prompt. The pending request expires after 30 seconds.
 
@@ -45,6 +47,10 @@ In Display mode with Auto, Eco Guard, working direct counters and the dynamic li
 In the final session report, compare `GpuOver30Budget` with `PairedBudgetSamples` and `HeavyOver30Budget` with `HeavyBudgetSamples`. `HeavyBusyMsPerSubmission` is an estimate from paired intervals in sustained slowdowns. `GpuTrialDeferralSamples` and `GpuEarlyReturnsTo30` count controller decisions. They do not measure frames saved, display latency or an FPS gain.
 
 ## Memory pressure during play
+
+Before playing, **Advanced → Review background apps** shows visible Chrome and Spotify windows in your Windows session. When available, it lists private resident memory for processes sharing each executable path. The number is an estimate. Closing a window may leave background processes running. Save your work first. Each app requires a separate confirmation and Glide only requests normal window closure. F8 never closes these apps.
+
+When the selected game has focus or the launcher is minimized or in the tray, Glide releases the launcher render resources, skips the running-window scan and suspends the launcher’s system-wide GPU scan. On a calibrated single-engine integrated GPU, it can still check engine saturation with a single total running-time query. F8 starts game-specific telemetry. Glide never purges the system file cache, empties game working sets or deletes shader data.
 
 On integrated graphics Glide draws its launcher panel using CPU software rendering. The panel is released during scaling. Game rendering stays with the game. After three calibrated direct GPU samples in Display mode, available RAM below 1536 MiB lets Glide close its unused system-wide GPU query and release the scratch buffer. `CounterBufferBytesReleased` reports only the buffer capacity, not an increase in system free memory. The fallback query reopens on demand.
 
@@ -123,6 +129,10 @@ Warnings, immediate page pressure and streaming bursts postpone optional memory 
 
 ### Reading the counters
 
+During Display play with learning enabled, the existing window worker also checks the game's Windows frame counter about every 40 ms once progress is confirmed. At stop, `GameCounterPauses125` and `GameCounterPauses500` count intervals of at least 125 ms and 500 ms with no observed progress. A long pause counts once in each category. `LongestCounterPauseMs` is the longest uninterrupted observation. These are lower bounds on counter inactivity. They cannot establish displayed frame times or the cause of a freeze.
+
+Counter resets and sampling gaps above 100 ms restart observation. A failed query or three queries taking more than 0.35 ms disable the extra checks. `GameCounterWatchStopped` indicates incomplete coverage. Counts are omitted if progress was never observed. `CounterPauseGuard` in `last-rates.csv` flags intervals during and up to three seconds after a detected pause. Glide defers optional diagnostics and holds limiter changes during that window. Five missing readings can still release the cap. Older archives remain readable.
+
 Glide samples once per second after warmup. Built-in benchmarks bypass the learner. Each scored phase needs at least 20 usable intervals with stable power. Menus, multiple surfaces, shader compilation and different scenes can skew results.
 
 | Field | Meaning |
@@ -131,7 +141,7 @@ Glide samples once per second after warmup. Built-in benchmarks bypass the learn
 | CaptureFPS | Submitted source frames per second, excluding discarded captures and generated intermediate frames. Available only in capture modes. |
 | EffectiveFPS | Lower of the two rates when both are available, or the usable rate. Used for scoring. |
 | Source | Indicates which measurement was used. A capture fallback never fills the game counter column. |
-| SubmitGaps65, QueueGaps, SubmitGaps100 | Counts of long submission intervals, queue-related delays and severe gaps. |
+| SubmitGaps65, QueueGaps, SubmitGaps100 | Scaler submission and queue gaps in capture modes. Zeros in Display and Windows do not imply smooth gameplay. |
 
 These readings cannot establish physical display FPS or input latency. Use PresentMon for frame-time analysis. The game settings, shader cache and driver files remain untouched by the learner.
 
@@ -146,6 +156,8 @@ With Auto and Eco Guard enabled, Eco and Fast Sharp can also hand off after 30 s
 The switch may briefly expose the source window. Windows scaling has different presentation timing and can feel worse for shooting. If that happens, stop with **F8**, choose **Observe**, turn **Eco Guard** off and restart Eco. Glide only tries the switch once per activation. Starting scaling while the built-in recorder is running keeps the selected mode fixed for comparison.
 
 ## Modes
+
+On an integrated GPU with Auto, Eco Guard and a fixed window size, a game already covering its monitor exactly can use Display directly from the Eco or Display preset. Glide avoids another capture surface, leaves the display timing and window position alone and keeps learning. This respects blocked and unmeasurable Display profiles. `NativePassthrough=1` records this path. If the game leaves fullscreen, press F8 again once it settles. This does not guarantee Windows selected independent flip.
 
 | Mode | How it works |
 | --- | --- |
@@ -250,11 +262,19 @@ Select the running game, open **Advanced → Benchmark** and choose **Test game 
 
 The report separates game presents from displayed output, lists the worst gaps and counts stalls. The Direct2D settings panel can produce idle events every 800 ms. Control runs exclude Glide. Scaled runs discard chains dominated by those idle ticks. An output-only run leaves game FPS blank. Review the raw trace if multiple swap chains are active. Input estimates concern the originating process. They cannot measure physical click-to-screen latency through the scaler. GPU, memory, page-in, disk and CPU counters are best effort and may be unavailable on localized systems.
 
+Recordings started from Glide match the selected executable path and filter by process ID. Display, Windows and control runs record only that game PID. Capture runs also filter the scaler by PID. `Game3DPercent` reports the average of the game's busiest 3D engine at each sample. `System3DPercent` includes other processes. `PresentP95Ms` is the 95th percentile submission interval. `Slowest1PctFPS` converts the mean of the longest 1% of valid submission intervals to FPS, rounding the sample count up. It requires at least 100 intervals. A blank means unavailable.
+
 ## Build and test
+
+For an offline policy and storage check without opening the game or switching the display, run `Start-Process .\bin\Glide.exe -ArgumentList '--test-learning' -WindowStyle Hidden -Wait -PassThru` in PowerShell and check for exit code 0. The tests use an isolated directory and never benchmark gameplay.
 
 Use Visual Studio 2022 Build Tools with x64 MSVC and PowerShell. Run `./build.ps1` to fetch pinned Windows SDK NuGet packages and PresentMon 2.6.1 on first build. Run `./test.ps1` on an unlocked desktop for visible output, click-through and shader smoke tests. Display switching is excluded. Use `./test.ps1 -Soak` to exercise repeated capture-pool resizing and deliberate pauses in the test panel. This also runs a Windows-to-Eco recovery test with the process counter disabled. Diagnostics stay separate under bin/runs/self-test and bin/runs/rescue-test. This tests the scaler and does not measure game performance. Run `./package.ps1` for a portable archive.
 
 ## Design references
+
+- [Microsoft DXGI flip model and DirectFlip conditions](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/for-best-performance--use-dxgi-flip-model)
+- [Microsoft on page input, mapped files and memory pressure](https://learn.microsoft.com/en-us/troubleshoot/windows-client/performance/how-to-determine-the-appropriate-page-file-size-for-64-bit-versions-of-windows)
+- [AMD guidance on the input rates needed for frame generation](https://gpuopen.com/fidelityfx-super-resolution-3/)
 
 - [AMD FidelityFX Super Resolution 1.0](https://gpuopen.com/manuals/fidelityfx_sdk/techniques/super-resolution-1/)
 - [Magpie](https://github.com/Blinue/Magpie)

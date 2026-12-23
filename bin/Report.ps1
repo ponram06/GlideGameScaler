@@ -1,4 +1,5 @@
-param([Parameter(Mandatory)][string]$Folder,[string]$Game='u4.exe',[string]$Run='unknown',[int]$ExpectedSeconds=60)
+param([Parameter(Mandatory)][string]$Folder,[string]$Game='u4.exe',[string]$Run='unknown',
+      [int]$ExpectedSeconds=60,[int]$GamePid=0,[int]$ScalerPid=0)
 $ErrorActionPreference='Stop'
 if(Test-Path (Join-Path $Folder 'incomplete.txt')){throw 'This run was marked incomplete.'}
 function Get-Mean($Values){
@@ -7,22 +8,34 @@ function Get-Mean($Values){
 function Get-Rate($Values){
  if($Values.Count -ge 2){[math]::Round(1000.0/($Values | Measure-Object -Average).Average,2)}
 }
-function Get-Values($Rows,$Field){
+function Get-SlowestRate($Sorted){
+ if($Sorted.Count -lt 100){return}
+ $n=[int][math]::Ceiling($Sorted.Count/100.0)
+ $sum=0.0
+ for($i=1;$i -le $n;$i++){$sum+=$Sorted[-$i]}
+ [math]::Round(1000.0*$n/$sum,2)
+}
+function Get-Values($Rows,$Field,[switch]$IncludeZero){
  foreach($r in $Rows){
   $value=0.0
-  if([double]::TryParse($r.$Field,[Globalization.NumberStyles]::Float,[cultureinfo]::InvariantCulture,[ref]$value) -and $value -gt 0){$value}
+  if([double]::TryParse($r.$Field,[Globalization.NumberStyles]::Float,[cultureinfo]::InvariantCulture,[ref]$value) -and
+     ![double]::IsInfinity($value) -and ($value -gt 0 -or ($IncludeZero -and $value -eq 0))){$value}
  }
 }
 $gpuFile=Join-Path $Folder 'gpu.csv'
 if(Test-Path $gpuFile){
  $samples=@(Import-Csv $gpuFile)
- $busy=Get-Mean @($samples | Where-Object {$_.Busy3D -ne ''} | ForEach-Object {[double]$_.Busy3D})
- $memory=@($samples | Where-Object {$_.AvailableMB -ne '' -and $null -ne $_.AvailableMB} | ForEach-Object {[double]$_.AvailableMB})
- $pages=@(Get-Values $samples PagesInputPerSec)
- $shared=@(Get-Values $samples SharedGpuBytes)
- $processors=@(Get-Values $samples CPUPercent)
+ $busy=Get-Mean @(Get-Values $samples Busy3D -IncludeZero)
+ $gameBusy=Get-Mean @(Get-Values $samples Game3D -IncludeZero)
+ $memory=@(Get-Values $samples AvailableMB -IncludeZero)
+ $pages=@(Get-Values $samples PagesInputPerSec -IncludeZero)
+ $shared=@(Get-Values $samples SharedGpuBytes -IncludeZero)
+ $processors=@(Get-Values $samples CPUPercent -IncludeZero)
 }
-$data=@(Import-Csv (Join-Path $Folder 'frames.csv'))
+$data=@(Import-Csv (Join-Path $Folder 'frames.csv') | Where-Object {
+ ($_.Application -eq $Game -and (!$GamePid -or $_.ProcessID -eq $GamePid)) -or
+ ($Run -eq 'after' -and $_.Application -eq 'Glide.exe' -and (!$ScalerPid -or $_.ProcessID -eq $ScalerPid))
+})
 if(!$data.Count){throw 'No presents captured. Check the process name and game state.'}
 # ETW can flush older game events when recording begins. Restrict both
 # processes to the scaler's active interval for an overlay comparison.
@@ -65,22 +78,26 @@ $results=foreach($app in @($Game,'Glide.exe') | Select-Object -Unique){
  Run=$Run
  Game=$Game
  Application=$app
+ ProcessID=$rows[0].ProcessID
  Presents=$rows.Count
  SpanSeconds=$span
  Coverage=$(if($span -lt .95*$ExpectedSeconds){'Partial'}else{'Complete'})
  PresentFPS=Get-Rate $times
+ Slowest1PctFPS=Get-SlowestRate $times
+ PresentP95Ms=$(if($times.Count){$times[[math]::Ceiling(.95*$times.Count)-1]})
  Output=$(if($Run -eq 'windows'){'DWM - output untracked'}elseif($Run -eq 'display'){'Native display'}elseif($app -eq 'Glide.exe'){'Scaler'}elseif($overlay.Count){'Covered game'}else{'Game'})
  DisplayFPS=$(if($Run -ne 'windows'){Get-Rate $display})
  DisplayP99Ms=$(if($Run -ne 'windows' -and $sortedDisplay.Count){$sortedDisplay[[math]::Ceiling(.99*$sortedDisplay.Count)-1]})
  DisplayIntervals=$(if($Run -ne 'windows'){$display.Count})
- DisplayOver50Ms=$(if($Run -ne 'windows'){@($display | Where-Object {$_ -gt 50}).Count})
+ DisplayOver50Ms=$(if($Run -ne 'windows' -and $display.Count){@($display | Where-Object {$_ -gt 50}).Count})
  MaxPresentMs=$(if($times.Count){$times[-1]})
  MaxDisplayMs=$(if($Run -ne 'windows' -and $sortedDisplay.Count){$sortedDisplay[-1]})
- PresentOver100Ms=@($times | Where-Object {$_ -gt 100}).Count
- PresentOver500Ms=@($times | Where-Object {$_ -ge 500}).Count
+ PresentOver100Ms=$(if($times.Count){@($times | Where-Object {$_ -gt 100}).Count})
+ PresentOver500Ms=$(if($times.Count){@($times | Where-Object {$_ -ge 500}).Count})
  MeanMs=Get-Mean $times
  P99Ms=$(if($times.Count){$times[[math]::Ceiling(.99*$times.Count)-1]})
  System3DPercent=$busy
+ Game3DPercent=$(if($app -eq $Game){$gameBusy})
  LowestAvailableMB=$(if($memory.Count){($memory | Measure-Object -Minimum).Minimum})
  PeakPagesInputPerSec=$(if($pages.Count){($pages|Measure-Object -Maximum).Maximum})
  PeakSharedGpuMB=$(if($shared.Count){[math]::Round(($shared|Measure-Object -Maximum).Maximum/1MB)})

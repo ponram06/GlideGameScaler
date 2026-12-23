@@ -26,7 +26,7 @@ $items=foreach($dir in Get-ChildItem -LiteralPath $Root -Directory | Sort-Object
  $warning=''
  if($game.Coverage -ne 'Complete' -or ($game.Run -eq 'after' -and $output.Coverage -ne 'Complete')){$warning='Check coverage'}
  if($onlyOutput){$warning='Output only'}
- $cells=foreach($v in @($game.PresentFPS,$output.DisplayFPS,$game.MeanMs,$game.P99Ms,$output.DisplayP99Ms,$output.MaxDisplayMs,$game.PresentOver100Ms,$game.System3DPercent,$game.ProcessInputEstimateMs)){
+ $cells=foreach($v in @($game.PresentFPS,$game.Slowest1PctFPS,$output.DisplayFPS,$game.MeanMs,$game.P99Ms,$output.DisplayP99Ms,$output.MaxDisplayMs,$game.PresentOver100Ms,$game.Game3DPercent,$game.System3DPercent,$game.ProcessInputEstimateMs)){
    "<td>$(Show-Value $v)</td>"
  }
  "<tr><td><b>$name</b><small>$date</small></td><td><a href='./$($dir.Name)/summary.csv'>$mode</a><small>$(Show-Value $game.SpanSeconds) s $warning</small></td>$($cells -join '')</tr>"
@@ -42,11 +42,11 @@ table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}td,t
 td:nth-child(-n+2),th:nth-child(-n+2){text-align:left}th,small,p{color:#afc0d4}small{display:block;white-space:nowrap}th{font-size:13px}p{max-width:82ch}
 </style><body><strong>GLIDE &nbsp; / &nbsp; LOCAL RESULTS</strong><h1>Benchmark history</h1>
 <p>Compare the same game, route and render scale. Open a mode to see its CSV. A dash means the measurement is unavailable.</p>
-<section><table><thead><tr><th>Game</th><th>Mode</th><th>Game<br>FPS</th><th>Display<br>FPS</th><th>Mean<br>ms</th><th>Game p99<br>ms</th><th>Display p99<br>ms</th><th>Worst display<br>ms</th><th>Game gaps<br>&gt;100 ms</th><th>3D<br>%</th><th>Input est.<br>ms</th></tr></thead>
+<section><table><thead><tr><th>Game</th><th>Mode</th><th>Game<br>FPS</th><th>Slowest 1%<br>FPS</th><th>Display<br>FPS</th><th>Mean<br>ms</th><th>Game p99<br>ms</th><th>Display p99<br>ms</th><th>Worst display<br>ms</th><th>Game gaps<br>&gt;100 ms</th><th>Game 3D<br>%</th><th>System 3D<br>%</th><th>Input est.<br>ms</th></tr></thead>
 <tbody>$($items -join '')</tbody></table></section>
 <h2>How to read the results</h2>
 <p>Game FPS counts presentation events. Display FPS follows the visible swap chain. Windows mode uses the compositor, so it has no separately measured Glide output. Its mode label records the requested test.</p>
-<p>Smaller p99 intervals mean shorter gaps among the slowest frames. Mean and game p99 describe the game process. The 3D column tracks the busiest system 3D engine. A 500 ms gap lasts half a second. In the CSV, PresentOver500Ms counts game or scaler intervals of at least that length.</p>
+<p>Slowest 1% FPS converts the mean of the longest 1% of game submission intervals to FPS. It needs at least 100 intervals. A lower p99 in milliseconds means shorter gaps. Game 3D tracks the game's busiest 3D engine, while System 3D includes other processes. PresentOver500Ms in the CSV counts intervals of at least half a second.</p>
 <p>Input estimates are process-level events. They cannot establish controller-to-screen delay through a scaler. If the picture feels delayed, leave Motion Flow off and compare with Game only.</p></body></html>
 "@
 $page | Set-Content -LiteralPath (Join-Path $Root 'index.html') -Encoding UTF8

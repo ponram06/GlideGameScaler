@@ -76,6 +76,7 @@ bool active = false, integrated = false, singleGpu = false;
 
 thread telemetryThread;
 atomic<bool> telemetryStop{};
+atomic<bool> panelSleeping{};
 winrt::handle telemetryExit;
 HICON gameIcon = nullptr;
 HICON appIcon = nullptr;
@@ -172,6 +173,7 @@ constexpr bool tightMemory(int freeMiB, int commitMiB)
 {
     return (freeMiB >= 0 && freeMiB < 1280) || (commitMiB >= 0 && commitMiB < 1536);
 }
+#include "game_prep.h"
 #include "learning_tests.h"
 #include "recorder.h"
 #include "ui.h"
@@ -339,6 +341,10 @@ void telemetryLoop()
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     PageMonitor memory;
+    GameGpuMeter idleMeter;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (integrated && singleGpu && telemetryAdapter && SUCCEEDED(telemetryAdapter->GetDesc1(&desc)))
+        idleMeter.init(desc.AdapterLuid);
     while (!telemetryStop)
     {
         auto session = monitored.load();
@@ -346,7 +352,20 @@ void telemetryLoop()
         {
             int gameGpu = -1, total = -1;
             bool directGpu = false;
-            if (session && session->meter.enabled)
+            if (!session && panelSleeping.load())
+            {
+                // Retain the F8 saturation guard with a single node query on
+                // calibrated hardware. Never scan all processes for a hidden UI.
+                if (query) releaseGpuQuery();
+                const int load = idleMeter.calibrated ? idleMeter.systemLoad() : -1;
+                if (load >= 0 || GetTickCount64() - lastGpuSample.load() > 3500)
+                {
+                    gpu = load;
+                    lastGpuSample = load >= 0 ? GetTickCount64() : 0;
+                }
+                sample(false);
+            }
+            else if (session && session->meter.enabled)
             {
                 auto &meter = session->meter;
                 const bool ready = meter.read(session->process.get(), gameGpu, total);
@@ -374,6 +393,12 @@ void telemetryLoop()
                 const bool poll = !session || !session->slowGpuPoll ||
                                   GetTickCount64() - lastGpuSample.load() >= session->gpuInterval();
                 gameGpu = sample(poll, session ? session->pid : 0);
+                if (!session && idleMeter.enabled)
+                {
+                    const int load = idleMeter.systemLoad(), reference = gpu.load();
+                    if (load >= 0 && reference >= 15)
+                        idleMeter.calibrated = abs(load-reference) <= 8;
+                }
             }
             if (session)
             {
@@ -823,7 +848,20 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
             heightNow = ch;
             POINT placement{};
             bool exact = false;
-            if (!test)
+            if (!test && stalls.training.alreadyFull)
+            {
+                // Native-sized window. Never create another full-screen
+                // surface or reposition a game which already covers its screen.
+                if (!haveOriginal || !DisplaySession::covers(c,m))
+                    throw hresult_error(E_FAIL,L"Game size changed. Press F8 again once it settles.");
+                stalls.displayStartW = outWidthNow = cw;
+                stalls.displayStartH = outHeightNow = ch;
+                DEVMODEW dm{ };
+                dm.dmSize = sizeof(dm);
+                if (EnumDisplaySettingsW(DisplaySession::monitorDevice(game).c_str(),ENUM_CURRENT_SETTINGS,&dm))
+                    stalls.displayRate = int(dm.dmDisplayFrequency);
+            }
+            else if (!test)
             {
                 if (!haveOriginal || IsZoomed(game) || IsIconic(game))
                     throw hresult_error(E_FAIL, L"Use a non-maximized game window for Display mode.");
@@ -855,6 +893,9 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
             }
             double graceUntil = milliseconds() + 500.0;
             double nextCheck = 0;
+            double nextProgress = graceUntil + 3500;
+            auto &train = stalls.training;
+            const bool watch = !test && !stalls.benchmark && train.enabled && train.counterReady;
             unsigned retries = 0;
             const int previousPriority = GetThreadPriority(GetCurrentThread());
             const bool lowered = !test && previousPriority == THREAD_PRIORITY_NORMAL &&
@@ -863,6 +904,20 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                    (test || milliseconds() < graceUntil || GetForegroundWindow() == game))
             {
                 const double now = milliseconds();
+                if (watch && train.processSamples.load() && !train.pauses.disabled && now >= nextProgress)
+                {
+                    // No new timer, thread, hook or capture surface.
+                    nextProgress = now + 35;
+                    ULONG value{};
+                    if (!train.query(stalls.process.get(),value))
+                        train.pauses.disabled = true;
+                    else
+                    {
+                        const double sampled = milliseconds();
+                        if (train.pauses.sample(sampled,value,sampled-now))
+                            train.pauseUntil = GetTickCount64() + 3000;
+                    }
+                }
                 if (!test && now >= nextCheck)
                 {
                     RECT current{};
@@ -875,6 +930,12 @@ void run(HWND game, ScaleMode mode, bool resize, bool scenery, bool deShimmer, i
                         stalls.displayLastH = current.bottom;
                         const bool mismatch = current.right != originalClient.right ||
                                               current.bottom != originalClient.bottom;
+                        if (stalls.training.alreadyFull && !DisplaySession::covers(clientRectScreen(game),m))
+                        {
+                            stalls.displayMismatch = true;
+                            errorText = L"Game left fullscreen. Press F8 again for the new size.";
+                            break;
+                        }
                         // Only correct a driver resize during mode entry. Later
                         // manual resizes are observed without fighting the user.
                         POINT origin{};
@@ -1992,6 +2053,11 @@ void begin(HWND g, int rescue = -1)
                     path = modelFile(dir, L"panel-" + to_wstring(GetCurrentProcessId()) + L"-" +
                                           to_wstring(testStart));
                 }
+                MONITORINFO monitor{sizeof(monitor)};
+                log->training.alreadyFull = !test && rescue < 0 && integrated && learning == 2 &&
+                    ecoGuard && !adaptive && (scaleMode == ScaleMode::Eco || scaleMode == ScaleMode::Display) &&
+                    GetMonitorInfoW(MonitorFromWindow(g,MONITOR_DEFAULTTONULL),&monitor) &&
+                    DisplaySession::covers(clientRectScreen(g),monitor.rcMonitor);
                 chosen = log->training.start(g, testRescue ? nullptr : log->process.get(), path, learning, scaleMode,
                                              targetFps, adaptive, ecoGuard);
                 auto &training = log->training;
@@ -2027,6 +2093,7 @@ void begin(HWND g, int rescue = -1)
             }
             if ((log->tightStart || log->pressureOverride) && !t.captures()) t.allowRescue = false;
         }
+        if (chosen != ScaleMode::Display) t.alreadyFull = false;
         // Keep measured runs on the explicitly selected backend.
         log->open(dir, chosen, adaptive, !test && ecoGuard && !benchmark && rescue < 0, telemetryAdapter.get());
         log->benchmark = benchmark;
@@ -2161,7 +2228,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT:
-        if (active && !test)
+        if (!test && (active || (panelSleeping && GetForegroundWindow() != w)))
             ValidateRect(w, nullptr);
         else
             panelUi.render(w);
@@ -2320,6 +2387,13 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
         }
         switch (id)
         {
+        case HIT_MEMORY:
+            if (!recorder.process)
+            {
+                try { statusLine = prep::review(w,pathName); }
+                catch (...) { statusLine = L"Background window review unavailable."; }
+            }
+            break;
         case HIT_AUTOTUNE:
             gameLibrary.autoTune(pathName);
             statusLine = L"Auto Tune applied a hardware preset. Verify performance in your game.";
@@ -2566,7 +2640,19 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             }
             return 0;
         }
-        if (a == 1 && !active && !test && !inTray && !IsIconic(w))
+        if (a == 1 && !active && !test)
+        {
+            const HWND front = GetForegroundWindow();
+            const bool gameFocused = front && front != w && !pathName.empty() &&
+                                     !_wcsicmp(processPath(front).c_str(),pathName.c_str());
+            bool sleepPanel = inTray || IsIconic(w) || gameFocused;
+            if (panelSleeping.exchange(sleepPanel) != sleepPanel)
+            {
+                if (sleepPanel) panelUi.shutdown();
+                else InvalidateRect(w,nullptr,FALSE);
+            }
+        }
+        if (a == 1 && !active && !test && !panelSleeping)
         {
             static ULONGLONG nextScan = 0;
             if (GetTickCount64() >= nextScan)
@@ -2602,7 +2688,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
             }
         }
         // Never waste GPU Direct2D repaints on the hidden panel while scaling is active.
-        if (!active && !IsIconic(w) && !inTray)
+        if (!active && !panelSleeping && !IsIconic(w) && !inTray)
             InvalidateRect(w, nullptr, FALSE);
         return 0;
     case WM_HOTKEY: {
@@ -2675,6 +2761,12 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
                     stats << L"\nLimiter samples     " << t.standbySamples << L" standby     "
                           << t.limitedSamples << L" capped";
                 stats << L"\nSharp FPS drops     " << d.drops;
+                if (t.pauses.seenAdvance)
+                {
+                    stats << L"\nGame counter pauses ≥125 ms     " << t.pauses.pauses
+                          << L"     ≥500 ms     " << t.pauses.severe;
+                    if (t.pauses.disabled) stats << L"  (partial)";
+                }
                 if (d.drops)
                 {
                     if (t.directLoad.polls && lastRun->directGpuSamples)

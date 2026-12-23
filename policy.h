@@ -7,6 +7,47 @@
 
 namespace tune
 {
+// Display has no scaler presents. Observe the game's monotonically increasing
+// Windows counter during existing window checks. These are lower bounds on
+// time without new submissions, never physical frame times.
+struct GamePauses
+{
+    uint32_t last = 0;
+    double observed = -1, since = -1, worst = 0;
+    unsigned polls = 0, pauses = 0, severe = 0, expensive = 0;
+    bool advancing = false, seenAdvance = false, disabled = false;
+    bool sample(double now, uint32_t value, double cost)
+    {
+        if (disabled) return false;
+        ++polls;
+        if (cost > .35 && ++expensive >= 3)
+        {
+            disabled = true;
+            return false;
+        }
+        if (observed < 0 || now <= observed || now-observed > 100 || value < last)
+        {
+            advancing = false;
+            since = now;
+        }
+        else if (value != last)
+        {
+            advancing = seenAdvance = true;
+            since = now;
+        }
+        const double wait = now - since;
+        if (advancing)
+        {
+            if (wait >= 125 && observed-since < 125) ++pauses;
+            if (wait >= 500 && observed-since < 500) ++severe;
+            worst = std::max(worst,wait);
+        }
+        observed = now;
+        last = value;
+        return advancing && wait >= 125;
+    }
+};
+
 // Keep independent snapshots for game presents and successfully submitted
 // source frames. Neither counter includes Glide-generated intermediates.
 struct Counter

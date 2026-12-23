@@ -52,6 +52,19 @@ struct GameGpuMeter
         return true;
     }
 
+    bool readNode(Snapshot &next)
+    {
+        D3DKMT_QUERYSTATISTICS s{};
+        s.AdapterLuid = luid;
+        s.Type = D3DKMT_QUERYSTATISTICS_NODE;
+        s.QueryNode.NodeId = node;
+        if (D3DKMTQueryStatistics(&s)) return enabled = false;
+        next.total = s.QueryResult.NodeInformation.GlobalInformation.RunningTime.QuadPart;
+        using Tick = std::chrono::duration<long long, std::ratio<1, 10000000>>;
+        next.time = std::chrono::duration_cast<Tick>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        return true;
+    }
+
     bool read(HANDLE proc, int &game, int &total)
     {
         D3DKMT_QUERYSTATISTICS s{};
@@ -62,17 +75,22 @@ struct GameGpuMeter
         if (D3DKMTQueryStatistics(&s)) return enabled = false;
         Snapshot next{};
         next.game = s.QueryResult.ProcessNodeInformation.RunningTime.QuadPart;
-        s.Type = D3DKMT_QUERYSTATISTICS_NODE;
-        s.hProcess = nullptr;
-        s.QueryNode.NodeId = node;
-        if (D3DKMTQueryStatistics(&s)) return enabled = false;
-        next.total = s.QueryResult.NodeInformation.GlobalInformation.RunningTime.QuadPart;
-        using Tick = std::chrono::duration<long long, std::ratio<1, 10000000>>;
-        next.time = std::chrono::duration_cast<Tick>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (!readNode(next)) return false;
         bool ready = previous.time != 0;
         if (ready && !delta(previous, next, game, total)) return enabled = false;
         previous = next;
         return ready;
+    }
+
+    // Launcher guard only. Never attribute this whole-engine reading to the game.
+    int systemLoad()
+    {
+        Snapshot next{};
+        if (!enabled || !readNode(next)) return -1;
+        int ignored, result;
+        const bool ok = previous.time && delta(previous,next,ignored,result);
+        previous = next;
+        return ok ? result : -1;
     }
 
     void calibrate(int game, int total, int referenceGame, int referenceTotal)

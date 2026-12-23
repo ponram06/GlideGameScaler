@@ -25,7 +25,7 @@ struct Training
         int requested, applied, limiterError;
         PageTraffic pages;
         bool reclaiming;
-        bool directGpu, powerTransition, heavyScene;
+        bool directGpu, powerTransition, heavyScene, pauseGuard;
     };
     struct Phase
     {
@@ -56,6 +56,8 @@ struct Training
     } rows;
     DisplayDrops drops;
     atomic<bool> busyScene{};
+    atomic<ULONGLONG> pauseUntil{};
+    tune::GamePauses pauses; // owned by the Display worker
     bool switched = false, ratesSaved = false;
     ULONGLONG transition = 0;
     mutex gate;
@@ -91,6 +93,7 @@ struct Training
     atomic<unsigned> refits{};
     unsigned priorRuns = 0;
     bool priorSaturated = false, workloadSaved = false;
+    bool alreadyFull = false;
     int lastPower = -1;
     unsigned settling = 0, powerDips = 0;
     void observePower(int battery)
@@ -111,9 +114,11 @@ struct Training
         engaged = true;
         pacing.start(tight || bandit.modes[selected].gpuLimited ||
                      (priorSaturated && selected == int(ScaleMode::Display) && !bandit.modes[selected].runs));
-        pacing.standbyAllowed = policy == 2 && priorSaturated && !workloadSection.empty() &&
+        // A first session can also earn standby after a sustained measured
+        // overload. Only previous evidence may start a session in standby.
+        pacing.standbyAllowed = policy == 2 && !workloadSection.empty() &&
                                 selected == int(ScaleMode::Display) && counterReady;
-        if (pacing.standbyAllowed) pacing.beginStandby();
+        if (pacing.standbyAllowed && priorSaturated) pacing.beginStandby();
         limiter->target = pacing.cap;
         limiter->pid = LONG(limitPid);
     }
@@ -260,7 +265,7 @@ struct Training
         if (enabled)
         {
             rows.chunks.reserve(16);
-            if (setting == 2 && guard && base == int(ScaleMode::Display) && power >= 0)
+            if (setting == 2 && guard && (base == int(ScaleMode::Display) || alreadyFull) && power >= 0)
             {
                 workloadSection = Workload::section(power,r.right,r.bottom);
                 workload.load(file,workloadSection);
@@ -301,6 +306,7 @@ struct Training
     int nextMode() const
     {
         const auto &display = bandit.modes[int(ScaleMode::Display)];
+        if (alreadyFull && !display.blocked && !display.noSignal) return int(ScaleMode::Display);
         if (base == int(ScaleMode::Display) && (display.gpuLimited || (!display.runs && priorSaturated)) &&
             !display.blocked && !display.noSignal)
             return base;
@@ -340,12 +346,12 @@ struct Training
         if (now - (handoff ? transition : started) < 4000)
             return;
         record(unsigned((now - started) / 1000), process, source, captureMode, load, free, reads,
-               battery, handoff, pace, gameGpu, traffic, reclaiming, directGpu);
+               battery, handoff, pace, gameGpu, traffic, reclaiming, directGpu, now < pauseUntil.load());
     }
 
     void record(unsigned second, double process, double source, bool captureMode, int load, int free,
                 int reads, int battery, bool handoff, tune::Pace pace, int gameGpu = -1,
-                PageTraffic traffic = {}, bool reclaiming = false, bool directGpu = false)
+                PageTraffic traffic = {}, bool reclaiming = false, bool directGpu = false, bool paused = false)
     {
         auto r = tune::measure(process, source, captureMode);
         auto &part = handoff ? after : primary;
@@ -387,7 +393,7 @@ struct Training
         const bool display = selected == int(ScaleMode::Display) && !handoff && !settling;
         const bool drop = drops.add(second, display ? r.process : -1, directGpu ? gameGpu : -1,
                                     free, traffic, reads, directLoad.inScene);
-        busyScene = drop || directLoad.inScene;
+        busyScene = drop || directLoad.inScene || paused;
         int requested = 0, applied = 0, error = 0;
         if (engaged)
         {
@@ -413,7 +419,7 @@ struct Training
                     limiter->target = pacing.update(r.process > 0 ? r.process : r.effective,
                                                    gameGpu >= 0 ? gameGpu : load, pace.queued,
                                                    reclaiming || directLoad.inScene || burst, load,
-                                                   settling != 0, directGpu && r.process > 0 && gameGpu >= 0,
+                                                   settling != 0 || paused, directGpu && r.process > 0 && gameGpu >= 0,
                                                    directLoad.inScene);
                 }
                 else
@@ -436,7 +442,7 @@ struct Training
         }
         rows.push_back({second, r, load, free, reads, battery, handoff ? int(ScaleMode::Windows) : selected,
                         pace, gameGpu, requested, applied, error, traffic, reclaiming, directGpu, settling != 0,
-                        directLoad.inScene});
+                        directLoad.inScene, paused});
         light = pressure.update(r.effective, target, load, free);
         if (allowRescue && valid && !handoff && rescueMode < 0)
             rescueMode = bandit.rescue(selected, s, part.invalid, part.silent);
@@ -516,10 +522,11 @@ struct Training
                 auto &part = savedAfter ? after : primary;
                 int id = savedAfter ? int(ScaleMode::Windows) : selected;
                 auto &s = part.score;
-                const auto rounded = lround(10 * s.total / s.count);
+                const bool useProcess = (savedAfter || !captures()) && part.processCount;
+                const auto rounded = lround(10 * (useProcess ? part.processTotal / part.processCount : s.total / s.count));
                 summary = wstring(modeName(id)) + L"  /  " + to_wstring(rounded / 10) + L"." +
                           to_wstring(rounded % 10) +
-                          ((savedAfter || !captures()) ? L" process FPS" : L" effective FPS");
+                          (useProcess ? L" process FPS" : L" effective FPS");
                 if (renderPercent) summary += L" at " + to_wstring(renderPercent) + L"%";
                 if (part.fallback) summary += L" (capture fallback)";
                 if (policy == 2)
@@ -540,7 +547,7 @@ struct Training
             log << "Second,ProcessFramesPerSecond,Gpu3DPercent,AvailableMiB,GameReadMiBps,OnBattery,ModeId,"
                    "CaptureFPS,EffectiveFPS,Source,SubmitGaps65,QueueGaps,SubmitGaps100,GameGpu3DPercent,"
                    "RequestedLimit,RTSSProfileLimit,LimiterError,PagesInPerSec,PagesOutPerSec,ReclaimGuard,"
-                   "Game3DBusyMsPerSubmission,PowerTransition,HeavyGpuScene\n"
+                   "Game3DBusyMsPerSubmission,PowerTransition,HeavyGpuScene,CounterPauseGuard\n"
                 << fixed << setprecision(2);
             for (size_t i = 0; i < rows.size(); ++i)
             {
@@ -564,7 +571,7 @@ struct Training
                 // readings can span several frame-counter samples.
                 if (s.directGpu && s.rate.process > 0 && s.gameGpu >= 0)
                     log << 10.0 * s.gameGpu / s.rate.process;
-                log << ',' << s.powerTransition << ',' << s.heavyScene << '\n';
+                log << ',' << s.powerTransition << ',' << s.heavyScene << ',' << s.pauseGuard << '\n';
             }
             log.close();
             if (log)

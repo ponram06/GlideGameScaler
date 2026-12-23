@@ -139,7 +139,8 @@ struct StallLog
         {
             const bool early = Workload::warn(training.pageCut, physical, traffic);
             if (early) ++pageWarnings;
-            if (early || ReclaimGuard::pressureNow(physical,traffic) || ReclaimGuard::streaming(freshReads,traffic))
+            if (early || now < training.pauseUntil.load() ||
+                ReclaimGuard::pressureNow(physical,traffic) || ReclaimGuard::streaming(freshReads,traffic))
                 quietUntil = now + 2200;
         }
         const bool footprint = now >= quietUntil.load() && needFootprint(now);
@@ -328,6 +329,7 @@ struct StallLog
                    << "\nDefaultShaderVolumeFreeMiBAtStart=" << shaderFreeMiB
                    << "\nDynamicRequested=" << int(training.limitPid != 0)
                    << "\nDisplayModeHz=" << displayRate.load()
+                   << "\nNativePassthrough=" << int(training.alreadyFull)
                    << "\nDisplayStartClient=" << displayStartW.load() << 'x' << displayStartH.load()
                    << "\nDisplayLastClient=" << displayLastW.load() << 'x' << displayLastH.load()
                    << "\nDisplayCorrections=" << displayCorrections.load()
@@ -394,6 +396,12 @@ struct StallLog
                 if (mode == ScaleMode::Display)
                 {
                     const auto &d = training.drops;
+                    const auto &p = training.pauses;
+                    status << "\nGameCounterPolls=" << p.polls << "\nGameCounterWatchStopped=" << p.disabled
+                           << "\nGameCounterProgressSeen=" << p.seenAdvance;
+                    if (p.seenAdvance)
+                        status << "\nGameCounterPauses125=" << p.pauses << "\nGameCounterPauses500=" << p.severe
+                               << "\nLongestCounterPauseMs=" << unsigned(p.worst);
                     status << "\nSharpDrops=" << d.drops
                            << "\nDropsWithGpu95=" << d.saturated
                            << "\nDropsWithPagePressure=" << d.pressured

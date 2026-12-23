@@ -33,6 +33,7 @@ enum HitId
     HIT_GUARD = 26,
     HIT_LEARN = 27,
     HIT_DYNAMIC = 28,
+    HIT_MEMORY = 29,
     HIT_TARGET_FPS = 80,
     HIT_ADAPTIVE = 31,
     HIT_START = 40,
@@ -114,6 +115,7 @@ inline int advancedMenu(HWND w)
         item(m, HIT_AUTOTUNE, L"Auto Tune");
         AppendMenu(m, MF_SEPARATOR, 0, nullptr);
     }
+    if (!recorder.process) item(m, HIT_MEMORY, L"Review background apps…");
     auto bench = sub(m, L"Benchmark");
     if (!pathName.empty())
     {
@@ -381,7 +383,7 @@ struct PanelUi
             if (icon) rt->DrawBitmap(iconBmp.get(), {46,121,78,153});
             text(icon?88.f:46.f,115,icon?250.f:295.f,42,selected?name:L"Ready to play?",fmtBig.get(),ink);
             wstring info = selected ? wstring(modes[int(scaleMode)]) + L"   /   " +
-                (dynamicEnabled && learning == 2 ? wstring(limiterReady() ? L"30–35 ready" : L"RTSS offline")
+                (dynamicEnabled && learning == 2 ? wstring(limiterReady() ? L"Auto pacing" : L"RTSS offline")
                                                   : to_wstring(targetFps) + L" FPS target") +
                 L"   /   " + (learning==2?L"Auto learning":learning?L"Observe mode":L"Learning off")
                 : L"Select a game or drop its folder here.";
@@ -410,7 +412,7 @@ struct PanelUi
             text(22,325,516,27,help,fmtSmallCenter.get(),ink);
             wstring note = statusLine;
             if (note.empty())
-                note = freeGbTenths < 16 ? L"Low memory. Close unused apps or lower texture quality." :
+                note = freeGbTenths < 16 ? L"Low RAM. Use Advanced → Review background apps." :
                        gpuName + L"   •   " + to_wstring(gb.load()) + L" GB RAM";
             text(18,349,524,38,note,fmtNote.get(),freeGbTenths<16?0xFFBB79:muted);
             line(24,393,536,393,0x243147,1);

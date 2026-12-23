@@ -15,7 +15,7 @@ struct Recorder
             return;
         }
         auto game = fs::path(pathName).filename().wstring();
-        if (game == L"Glide.exe")
+        if (!_wcsicmp(game.c_str(),L"Glide.exe"))
             return;
         auto script = home / L"Record.ps1";
         if (!fs::is_regular_file(script) || !fs::is_regular_file(home / L"PresentMon.exe"))
@@ -44,7 +44,8 @@ struct Recorder
         GetSystemDirectory(dir, MAX_PATH);
         auto ps = fs::path(dir) / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
         wstring args = L"\"" + ps.wstring() + L"\" -NoProfile -NonInteractive -File \"" + script.wstring() +
-                       L"\" -Game \"" + game + L"\" -Run " + mode + L" -Mode " + label + L" -Seconds 45 -Delay 18";
+                       L"\" -Game \"" + game + L"\" -GamePath \"" + pathName + L"\" -ScalerPid " +
+                       to_wstring(GetCurrentProcessId()) + L" -Run " + mode + L" -Mode " + label + L" -Seconds 45 -Delay 18";
         STARTUPINFO si{sizeof(si)};
         PROCESS_INFORMATION pi{};
         if (!CreateProcess(ps.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, home.c_str(),

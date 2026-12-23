@@ -89,10 +89,10 @@ struct DynamicRate
                total + game * (fps < 35 ? (35 - fps) / fps : 0.) <= 98;
     }
     int update(double fps, int gpu, unsigned delays, bool reclaiming = false, int total = -1,
-               bool powerTransition = false, bool aligned = false, bool heavyScene = false)
+               bool holdChanges = false, bool aligned = false, bool heavyScene = false)
     {
         ++age;
-        budget.sample(fps,gpu,aligned && !powerTransition,heavyScene);
+        budget.sample(fps,gpu,aligned && !holdChanges,heavyScene);
         if (!(fps > 0 && fps <= 300))
         {
             slowRun = recovery = 0;
@@ -105,10 +105,10 @@ struct DynamicRate
             return cap;
         }
         missing = 0;
-        if (powerTransition)
+        if (holdChanges)
         {
             slowRun = recovery = 0;
-            // Don't reconfigure RTSS while the laptop changes power states.
+            // Hold RTSS steady through power changes and game counter pauses.
             // Missing-counter release above still takes precedence.
             stable = weak = age = 0;
             probing = false;

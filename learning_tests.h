@@ -7,6 +7,34 @@ inline int testLearning(const fs::path &dir)
     fs::create_directories(dir);
 #define VERIFY(condition) do { if (!(condition)) return __LINE__; } while (false)
     {
+        VERIFY(prep::label(L"CHROME.EXE") && prep::label(L"Spotify.exe"));
+        VERIFY(!prep::label(L"glide.exe") && !prep::label(L"chrome.exe.tmp") && !prep::label(L"tll.exe"));
+        const RECT secondary{-1920,20,0,1100};
+        VERIFY(DisplaySession::covers(secondary,secondary));
+        VERIFY(!DisplaySession::covers({0,0,1920,1080},secondary));
+        VERIFY(!DisplaySession::covers({-1920,20,-1,1100},secondary));
+        VERIFY(!DisplaySession::covers({},{}));
+        Training native;
+        native.base = int(ScaleMode::Eco);
+        native.alreadyFull = true;
+        VERIFY(native.nextMode()==int(ScaleMode::Display));
+        native.bandit.modes[int(ScaleMode::Display)].blocked = true;
+        VERIFY(native.nextMode()==int(ScaleMode::Eco));
+        GamePauses watch;
+        for (int i=0;i<20;++i) VERIFY(!watch.sample(i*40,0,.01));
+        VERIFY(!watch.pauses && !watch.seenAdvance);
+        VERIFY(!watch.sample(800,1,.01));
+        VERIFY(watch.seenAdvance);
+        for (int i=1;i<=14;++i) VERIFY(watch.sample(800+40*i,1,.01)==(i>=4));
+        VERIFY(watch.pauses==1 && watch.severe==1 && watch.worst==560);
+        VERIFY(!watch.sample(1400,2,.01));
+        VERIFY(!watch.sample(1950,2,.01)); // sampling stopped
+        VERIFY(!watch.sample(1990,1,.01)); // game counter restarted
+        VERIFY(!watch.advancing && watch.seenAdvance);
+        for (int i=0;i<3;++i) watch.sample(2030+40*i,4+i,1.);
+        VERIFY(watch.disabled && watch.pauses==1 && watch.severe==1);
+    }
+    {
         Workload fit;
         fit.runs = fit.gpuRuns = 2;
         fit.pair({1,30,900,40000,0},{4,5,900,2,0});
@@ -54,6 +82,12 @@ inline int testLearning(const fs::path &dir)
         for(unsigned i=1; i<=61; ++i)
             live.record(i,22,-1,false,99,910,4,0,false,{},99,{5,0},false,true);
         VERIFY(live.refits == 1 && live.online.aligned == 61 && live.pageCut == 12288);
+        live.file = dir / L"test-new-header.ini";
+        live.finish(true,false,dir);
+        VERIFY(live.ratesSaved);
+        fs::copy_file(dir / "last-rates.csv", archive / "last-rates.csv", fs::copy_options::overwrite_existing);
+        VERIFY(replayWorkload(file,0,1280,720));
+        VERIFY(copy.load(file,key) && copy.runs==1 && copy.all.samples==60);
         ofstream(archive/"last-session.txt",ios::app) << "DisplaySizeMismatch=1\n";
         VERIFY(!replayWorkload(file,0,1280,720));
     }
@@ -236,6 +270,24 @@ inline int testLearning(const fs::path &dir)
     paced.finish(true,false,{});
     VERIFY(!mock.pid && !mock.target);
     {
+        Training first;
+        first.enabled = first.counterReady = true;
+        first.policy = 2;
+        first.selected = int(ScaleMode::Display);
+        first.power = 0;
+        first.limitPid = 503;
+        first.workloadSection = L"new-game";
+        first.engageLimiter(true);
+        VERIFY(mock.target==30 && !first.pacing.standby);
+        mock.applied = 30;
+        for (unsigned i=1;i<24;++i)
+            first.record(i,19,-1,false,99,1750,0,0,false,{},99,{0,0},false,true);
+        VERIFY(mock.target==30 && first.directLoad.inScene);
+        first.record(24,19,-1,false,99,1750,0,0,false,{},99,{0,0},false,true);
+        VERIFY(!mock.target && first.pacing.standby && first.pacing.releases==1);
+        first.finish(true,false,{});
+    }
+    {
         Training low;
         low.enabled = low.counterReady = low.priorSaturated = true;
         low.policy = 2;
@@ -247,7 +299,10 @@ inline int testLearning(const fs::path &dir)
         mock.applied = 0;
         low.engageLimiter();
         VERIFY(mock.target == 0 && mock.pid == 502 && low.pacing.standby);
-        for (unsigned i=1;i<=40;++i)
+        low.record(1,39,-1,false,75,1700,0,0,false,{},75,{0,0},false,true,true);
+        VERIFY(low.busyScene && low.rows.back().pauseGuard && !low.rows.back().powerTransition);
+        VERIFY(!mock.target && low.pacing.standby);
+        for (unsigned i=2;i<=40;++i)
             low.record(i,18,-1,false,99,1700,0,0,false,{},99,{0,0},false,true);
         VERIFY(mock.target==0 && low.standbySamples==40 && !low.limitedSamples);
         low.finish(true,false,dir);
@@ -308,9 +363,9 @@ inline int testLearning(const fs::path &dir)
     {
         ifstream check(dir / L"last-rates.csv");
         string line;
-        VERIFY(getline(check, line) && line.ends_with("Game3DBusyMsPerSubmission,PowerTransition,HeavyGpuScene"));
+        VERIFY(getline(check, line) && line.ends_with("Game3DBusyMsPerSubmission,PowerTransition,HeavyGpuScene,CounterPauseGuard"));
         for (int i = 0; i < 6; ++i) VERIFY(getline(check, line));
-        VERIFY(line.ends_with(",40.00,0,0"));
+        VERIFY(line.ends_with(",40.00,0,0,0"));
     }
     Library library;
     library.file = dir / L"profiles.ini";

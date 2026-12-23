@@ -170,8 +170,13 @@ inline bool replayWorkload(const fs::path &model, int power, int w, int h)
             meta["DisplaySizeMismatch"]!="0" || meta["DisplayOffsetMismatch"]=="1" ||
             meta["Fallback"]!="none") continue;
         ifstream rows(csv);
-        if (!getline(rows,line) || !line.starts_with("Second,ProcessFramesPerSecond,Gpu3DPercent,AvailableMiB,") ||
-            !line.ends_with(",PagesInPerSec,PagesOutPerSec,ReclaimGuard,Game3DBusyMsPerSubmission,PowerTransition,HeavyGpuScene")) continue;
+        if (!getline(rows,line)) continue;
+        constexpr string_view extra = ",CounterPauseGuard";
+        const bool withGuard = line.ends_with(extra);
+        if (withGuard) line.resize(line.size()-extra.size());
+        if (!line.starts_with("Second,ProcessFramesPerSecond,Gpu3DPercent,AvailableMiB,") ||
+            !line.ends_with(",PagesInPerSec,PagesOutPerSec,ReclaimGuard,Game3DBusyMsPerSubmission,PowerTransition,HeavyGpuScene") ||
+            count(line.begin(),line.end(),',') != 22) continue;
         auto next = fit;
         WorkloadRun run;
         bool ok = true;
@@ -180,7 +185,9 @@ inline bool replayWorkload(const fs::path &model, int power, int w, int h)
             istringstream input(line);
             string v[23];
             for (auto &field : v) if (!getline(input,field,',')) { ok = false; break; }
-            if (!ok || v[6]!="3" || v[5]!=to_string(power) || v[21]!="0" ||
+            string guard;
+            if (!ok || (withGuard && (!getline(input,guard) || (guard!="0" && guard!="1"))) ||
+                !input.eof() || v[6]!="3" || v[5]!=to_string(power) || v[21]!="0" ||
                 (v[16]!="0" && v[16]!="-1"))
                 { ok = false; break; }
             const int error = v[16]=="-1" ? -1 : 0;

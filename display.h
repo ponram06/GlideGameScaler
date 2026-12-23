@@ -49,6 +49,11 @@ inline int syncedFrameLimit(const std::filesystem::path &exe)
 // Native display mode matching and best-effort restoration.
 struct DisplaySession
 {
+    static bool covers(const RECT &client, const RECT &screen)
+    {
+        return screen.right > screen.left && screen.bottom > screen.top &&
+               EqualRect(&client,&screen);
+    }
     bool active = false;
     wstring deviceName;
     DEVMODEW original{};
