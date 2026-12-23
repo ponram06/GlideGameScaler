@@ -1954,6 +1954,7 @@ void begin(HWND g, int rescue = -1)
             const auto cfg = renderTrial::settings(pathName);
             const auto settings = renderTrial::read(cfg);
             log->training.renderPercent = renderTrial::percent(settings);
+            if (!settings.empty()) log->training.renderFile = cfg;
             if (integrated && !benchmark && rescue < 0 && learning == 2 && ecoGuard &&
                 scaleMode == ScaleMode::Display && renderTrial::known720Window(
                     settings, renderTrial::read(cfg.wstring() + L".glide-original")))
@@ -2667,6 +2668,12 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM a, LPARAM b)
                 wostringstream stats;
                 stats << fixed << setprecision(1) << L"Game FPS     " << t.primary.processTotal / t.primary.processCount;
                 if (d.heavyCount) stats << L"     GPU-heavy scenes     " << d.heavyTotal / d.heavyCount;
+                if (t.renderChanged)
+                    stats << L"\nRender scale changed or could not be verified. Learning skipped.";
+                else if (t.renderPercent) stats << L"\nConfigured render scale     " << t.renderPercent << L"%";
+                if (t.standbySamples)
+                    stats << L"\nLimiter samples     " << t.standbySamples << L" standby     "
+                          << t.limitedSamples << L" capped";
                 stats << L"\nSharp FPS drops     " << d.drops;
                 if (d.drops)
                 {

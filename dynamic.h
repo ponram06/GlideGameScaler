@@ -63,6 +63,15 @@ struct DynamicRate
     int cap = 35, age = 0, weak = 0, stable = 0, missing = 0, backoff = 0;
     bool probing = false;
     bool protectGpu = false;
+    bool standbyAllowed = false, standby = false;
+    unsigned slowRun = 0, recovery = 0, releases = 0;
+    void beginStandby()
+    {
+        standby = true;
+        cap = stable = weak = age = 0;
+        probing = false;
+        recovery = slowRun = 0;
+    }
     RenderBudget budget;
     unsigned deferredTrials = 0, earlyReturns = 0;
     void start(bool constrained)
@@ -86,6 +95,7 @@ struct DynamicRate
         budget.sample(fps,gpu,aligned && !powerTransition,heavyScene);
         if (!(fps > 0 && fps <= 300))
         {
+            slowRun = recovery = 0;
             stable = weak = 0;
             if (++missing >= 5)
             {
@@ -97,11 +107,33 @@ struct DynamicRate
         missing = 0;
         if (powerTransition)
         {
+            slowRun = recovery = 0;
             // Don't reconfigure RTSS while the laptop changes power states.
             // Missing-counter release above still takes precedence.
             stable = weak = age = 0;
             probing = false;
             return cap;
+        }
+        // Do not keep applying an extra profile while the game runs well
+        // below both ceilings. A zero target restores the user's RTSS limit.
+        if (standby)
+        {
+            recovery = fps >= 28.5 ? recovery + 1 : 0;
+            // A brief pan or transition can produce a few fast seconds.
+            // Avoid a profile write unless recovery lasts or FPS exceeds 35.
+            if (fps <= 35 && recovery < 5) return 0;
+            standby = false;
+            recovery = 0;
+            weak = stable = age = 0;
+            return cap = 30;
+        }
+        slowRun = standbyAllowed && aligned && cap == 30 && heavyScene &&
+                  gpu >= 95 && gpu <= 100 && fps < 25 ? slowRun + 1 : 0;
+        if (slowRun >= 15)
+        {
+            ++releases;
+            beginStandby();
+            return 0;
         }
         // A loading pause can end with just one or two submitted frames.
         // Do not rewrite the RTSS profile on that first partial interval.

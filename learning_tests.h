@@ -236,6 +236,38 @@ inline int testLearning(const fs::path &dir)
     paced.finish(true,false,{});
     VERIFY(!mock.pid && !mock.target);
     {
+        Training low;
+        low.enabled = low.counterReady = low.priorSaturated = true;
+        low.policy = 2;
+        low.selected = int(ScaleMode::Display);
+        low.power = 0;
+        low.file = modelFile(dir,L"standby");
+        low.context = low.workloadSection = L"standby-fixture";
+        low.limitPid = 502;
+        mock.applied = 0;
+        low.engageLimiter();
+        VERIFY(mock.target == 0 && mock.pid == 502 && low.pacing.standby);
+        for (unsigned i=1;i<=40;++i)
+            low.record(i,18,-1,false,99,1700,0,0,false,{},99,{0,0},false,true);
+        VERIFY(mock.target==0 && low.standbySamples==40 && !low.limitedSamples);
+        low.finish(true,false,dir);
+        VERIFY(low.scoreSaved && low.workloadSaved && !mock.pid);
+        DynamicRate relief;
+        relief.standbyAllowed = true;
+        relief.start(true);
+        for(int i=0;i<14;++i) VERIFY(relief.update(20,99,0,false,99,false,true,true)==30);
+        VERIFY(relief.update(19,99,0,false,99,false,false,true)==30 && !relief.slowRun);
+        for(int i=0;i<15;++i) relief.update(20,99,0,false,99,false,true,true);
+        VERIFY(!relief.cap && relief.standby && relief.releases==1);
+        VERIFY(!relief.update(29,99,0) && !relief.update(30,99,0));
+        VERIFY(!relief.update(-1,0,0) && !relief.recovery);
+        VERIFY(!relief.update(29,99,0) && !relief.update(30,99,0));
+        VERIFY(!relief.update(32,99,0) && !relief.update(30,99,0));
+        VERIFY(relief.update(29,98,0)==30 && !relief.standby);
+        relief.beginStandby();
+        VERIFY(relief.update(38,100,0)==30);
+    }
+    {
         Training stream;
         stream.enabled = true;
         stream.selected = int(ScaleMode::Display);
@@ -365,7 +397,21 @@ inline int testLearning(const fs::path &dir)
     VERIFY(renderTrial::convert("bad data", false).empty());
     VERIFY(renderTrial::freeMiB(dir) >= 0);
     ofstream(cfg, ios::binary) << detail;
+    Training mixedScale;
+    mixedScale.renderFile = cfg;
+    mixedScale.renderPercent = 80;
+    mixedScale.enabled = true;
+    mixedScale.file = modelFile(dir,L"mixed");
+    mixedScale.context = L"mixed-scale";
+    mixedScale.loadRenderProfile();
+    VERIFY(mixedScale.context == L"mixed-scale-render80");
+    mixedScale.checkRender(1,false);
+    VERIFY(mixedScale.lastRenderPercent==80 && !mixedScale.renderChanged);
+    for (int i=0;i<30;++i) mixedScale.record(i,30,-1,false,99,1800,0,0,false,{});
     VERIFY(renderTrial::exchangeScale(cfg, false));
+    mixedScale.finish(true,false,dir);
+    VERIFY(mixedScale.renderChanged && mixedScale.lastRenderPercent==70 &&
+           !mixedScale.scoreSaved && !mixedScale.workloadSaved && mixedScale.ratesSaved);
     auto reduced = renderTrial::read(cfg);
     VERIFY(renderTrial::percent(reduced) == 70);
     VERIFY(renderTrial::percent(renderTrial::read(renderTrial::settings(dir / "tll.exe"))) == 70);

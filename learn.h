@@ -62,6 +62,28 @@ struct Training
     bool enabled = false, closed = false, valid = true, counterReady = false, exhausted = false;
     int base = 0, selected = 0, target = 30, power = -1, policy = 0;
     int syncedLimit = 0, renderPercent = 0;
+    fs::path renderFile;
+    ULONGLONG nextRenderCheck = 0;
+    FILETIME renderStamp{};
+    int lastRenderPercent = 0;
+    bool renderChanged = false;
+    void checkRender(ULONGLONG now, bool final)
+    {
+        if (renderFile.empty() || (!final && now < nextRenderCheck)) return;
+        nextRenderCheck = now + 5000;
+        WIN32_FILE_ATTRIBUTE_DATA attr{};
+        const bool known = GetFileAttributesExW(renderFile.c_str(),GetFileExInfoStandard,&attr) != FALSE;
+        if (!final && (!known || CompareFileTime(&attr.ftLastWriteTime,&renderStamp) == 0)) return;
+        const auto text = renderTrial::read(renderFile);
+        if (!final && text.empty()) return; // retry a concurrent save
+        lastRenderPercent = renderTrial::percent(text);
+        if (known) renderStamp = attr.ftLastWriteTime;
+        if (lastRenderPercent != renderPercent)
+        {
+            renderChanged = true;
+            valid = false;
+        }
+    }
     Workload workload;
     WorkloadRun online;
     wstring workloadSection;
@@ -81,7 +103,7 @@ struct Training
     DWORD limitPid = 0;
     DynamicRate pacing;
     bool engaged = false;
-    unsigned limitedSamples = 0;
+    unsigned limitedSamples = 0, standbySamples = 0;
     bool shortWarningSaved = false, scoreSaved = false;
     void engageLimiter(bool tight = false)
     {
@@ -89,6 +111,9 @@ struct Training
         engaged = true;
         pacing.start(tight || bandit.modes[selected].gpuLimited ||
                      (priorSaturated && selected == int(ScaleMode::Display) && !bandit.modes[selected].runs));
+        pacing.standbyAllowed = policy == 2 && priorSaturated && !workloadSection.empty() &&
+                                selected == int(ScaleMode::Display) && counterReady;
+        if (pacing.standbyAllowed) pacing.beginStandby();
         limiter->target = pacing.cap;
         limiter->pid = LONG(limitPid);
     }
@@ -168,11 +193,11 @@ struct Training
         }
     }
 
-    // A smaller internal render size must earn its own scores. Preserve
-    // explicit mode exclusions across the two settings.
+    // Legacy untagged runs can contain multiple render scales. Carry over
+    // explicit mode exclusions but keep known scale scores independent.
     void loadRenderProfile()
     {
-        if (renderPercent != 70) { load(); return; }
+        if (!renderPercent) { load(); return; }
         load();
         const auto unpaced = bandit;
         if (limitPid)
@@ -184,7 +209,7 @@ struct Training
         }
         auto regular = bandit;
         bandit = {};
-        context += L"-render70";
+        context += L"-render" + to_wstring(renderPercent);
         load();
         for (int i = 0; i < 6; ++i)
             if ((regular.modes[i].blocked && !regular.modes[i].automaticBlock) ||
@@ -295,6 +320,7 @@ struct Training
         if (closed) return;
         const auto now = GetTickCount64();
         observePower(battery);
+        checkRender(now, false);
         if (handoff && !switched)
         {
             switched = true;
@@ -376,6 +402,7 @@ struct Training
                 // requesting the next one. Never wait in the renderer.
                 if (!error && requested == applied)
                 {
+                    if (pacing.standby && !applied && r.process > 0) ++standbySamples;
                     // No extra GPU queries. Only protect Display sessions with
                     // measured saturation on this machine or in this session.
                     pacing.protectGpu = directGpu && !handoff && selected == int(ScaleMode::Display) &&
@@ -389,7 +416,11 @@ struct Training
                                                    settling != 0, directGpu && r.process > 0 && gameGpu >= 0,
                                                    directLoad.inScene);
                 }
-                else pacing.budget.reset();
+                else
+                {
+                    pacing.budget.reset();
+                    pacing.slowRun = pacing.recovery = 0;
+                }
             }
         }
         if (!workloadSection.empty() && selected == int(ScaleMode::Display) && !handoff)
@@ -465,7 +496,10 @@ struct Training
             releaseLimiter();
             if (folder.empty() || !enabled) return;
             if (interrupted) valid = false;
-            if (limitPid && limitedSamples < 5)
+            checkRender(GetTickCount64(), true);
+            if (renderChanged)
+                summary = L"Render scale changed or could not be verified. Run excluded from learning.";
+            else if (limitPid && limitedSamples + standbySamples < 5)
             {
                 valid = false;
                 summary = L"Too few confirmed RTSS samples. Pacing history unchanged.";

@@ -369,12 +369,17 @@ struct StallLog
                         status << '\n' << prefix << "EffectiveFPS=" << p.score.total / p.score.count;
                 };
                 writePhase("", training.primary);
+                if (!training.renderFile.empty())
+                    status << "\nFinalRenderPercent=" << training.lastRenderPercent
+                           << "\nRenderScaleChangedOrUnverified=" << training.renderChanged;
                 status << "\nWorkloadSaved=" << training.workloadSaved;
                 status << "\nPowerTransitionDips=" << training.powerDips;
                 if (training.limitPid)
                 {
                     const auto &p = training.pacing;
                     status << "\nRTSSProfileSamples=" << training.limitedSamples
+                           << "\nLimiterStandbySamples=" << training.standbySamples
+                           << "\nLimiterHeavyReleases=" << p.releases
                            << "\nProbeBackoff=" << p.backoff
                            << "\nPairedBudgetSamples=" << p.budget.intervals
                            << "\nGpuOver30Budget=" << p.budget.slow
